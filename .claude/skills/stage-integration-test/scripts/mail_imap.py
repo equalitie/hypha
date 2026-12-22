@@ -18,6 +18,7 @@ Commands (all print plain text for the agent):
   show   UID [--links]                  Summary and text body of one message.
   check  UID [--expect TEXT ...]        Only the empty-substitution check.
   diag                                  Folders, counts, dates; no addresses or subjects.
+  selftest                              Send ONE letter to <user>+selftest@ via mail.smtp, wait.
 
 Exit codes: 0 found/ok, 1 not found or check failed, 2 configuration or IMAP error.
 
@@ -33,10 +34,12 @@ import imaplib
 import json
 import os
 import re
+import smtplib
 import sys
 import time
 from datetime import UTC, datetime, timedelta
-from email.utils import getaddresses, parsedate_to_datetime
+from email.message import EmailMessage
+from email.utils import format_datetime, getaddresses, make_msgid, parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -54,7 +57,7 @@ EMPTY_SUBST = [
     (re.compile(r"(?i)\bfor\s{2,}(days|minutes|hours)\b"), "number empty before unit"),
     (re.compile(r"\{\{|\}\}|\{%|%\}"), "unrendered template tag"),
     (re.compile(r"\bNone\b"), "None rendered"),
-    (re.compile(r"(?i)\b(dear|hi|hello)\s*,"), "empty name in greeting"),
+    (re.compile(r"(?i)\b(dear|hi|hello)\s+,"), "empty name in greeting"),
     (re.compile(r"\[\s*\]|\(\s*\)"), "empty brackets"),
     (re.compile(r"https?://(?:/|\s|$)"), "URL without host"),
 ]
@@ -111,6 +114,11 @@ def load_settings():
     if not password:
         die("no IMAP password: set HYPHA_QA_IMAP_PASSWORD or mail.imap.password")
     return imap, password
+
+
+def imap_smtp(user):
+    mail = json.loads(CONFIG.read_text(encoding="utf-8")).get("mail", {})
+    return mail.get("smtp") or {}
 
 
 def connect(imap, password):
@@ -356,6 +364,44 @@ def cmd_diag(conn, args):
     return 0
 
 
+def cmd_selftest(conn, args):
+    """Send one letter from the mailbox to <user>+selftest@ over its SMTP, wait for it.
+
+    Checks that the mailbox can send, receives plus addresses, and that IMAP sees new
+    mail. Sends exactly one message, to the mailbox itself.
+    """
+    smtp = args.smtp
+    if not smtp.get("host"):
+        die("mail.smtp.host is empty in config.local.json")
+    local, domain = args.user.split("@", 1)
+    to = f"{local}+selftest@{domain}"
+    started = datetime.now(UTC) - timedelta(seconds=5)
+    msg = EmailMessage()
+    msg["From"] = args.user
+    msg["To"] = to
+    msg["Subject"] = f"[QA selftest {started.strftime('%Y%m%d-%H%M%S')}] plus-address delivery check"
+    msg["Date"] = format_datetime(datetime.now(UTC))
+    msg["Message-ID"] = make_msgid(domain=domain)
+    msg.set_content("Automatic check of the stage test mailbox. No action needed.")
+    port = int(smtp.get("port") or 587)
+    try:
+        if smtp.get("ssl"):
+            server = smtplib.SMTP_SSL(smtp["host"], port, timeout=30)
+        else:
+            server = smtplib.SMTP(smtp["host"], port, timeout=30)
+            if smtp.get("starttls", True):
+                server.starttls()
+        server.login(smtp.get("user") or args.user, args.password)
+        server.send_message(msg)
+        server.quit()
+    except (smtplib.SMTPException, OSError) as e:
+        die(f"SMTP: {e}")
+    print(f"sent 1 message to {to} via {smtp['host']}:{port}")
+    args.to, args.subject, args.links, args.expect = to, "QA selftest", False, []
+    args.since = started.isoformat()
+    return cmd_wait(conn, args)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -377,15 +423,19 @@ def main():
     c.add_argument("uid")
     c.add_argument("--expect", action="append", default=[])
     sub.add_parser("diag", help="folders, counts and dates only, no addresses")
+    st = sub.add_parser("selftest", help="send one letter to <user>+selftest@ and wait")
+    st.add_argument("--timeout", type=int, default=120)
     args = p.parse_args()
 
     imap, password = load_settings()
     args.folder = imap.get("folder") or "INBOX"
     args.user = imap["user"]
+    args.password = password
+    args.smtp = imap_smtp(imap["user"])
     conn = connect(imap, password)
     try:
         return {"wait": cmd_wait, "list": cmd_list, "show": cmd_show, "check": cmd_check,
-                "diag": cmd_diag}[
+                "diag": cmd_diag, "selftest": cmd_selftest}[
             args.cmd
         ](conn, args)
     finally:

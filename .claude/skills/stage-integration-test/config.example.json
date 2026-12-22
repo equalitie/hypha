@@ -54,7 +54,13 @@
       "password": "",
       "folder": "INBOX"
     },
-    "web_url": ""
+    "web_url": "",
+    "smtp": {
+      "host": "",
+      "port": 587,
+      "starttls": true,
+      "ssl": false
+    }
   },
   "settings_known": {
     "_comment": "Fill in what you know about stage env settings; empty means unknown and the agent will ask.",

@@ -11,8 +11,8 @@ It reads the accounts from config.local.json and prints a bash snippet with a
 the application's directory and environment. Nothing in this repo has to be deployed.
 
 On the server the snippet:
-- refuses to run unless the default Wagtail site's hostname contains "stage"
-  (set QA_FORCE=1 to override after checking you really are on staging);
+- refuses to run unless the Wagtail site hostname, ALLOWED_HOSTS or
+  WAGTAILADMIN_BASE_URL contains "stage" (QA_FORCE=1 overrides it);
 - creates missing users with full name and exact groups (existing ones get their
   groups and name synced, never superuser);
 - gives each new user a random password and prints it once; existing passwords are
@@ -41,12 +41,19 @@ from wagtail.models import Site
 
 from hypha.apply.users.models import User
 
+from django.conf import settings
+
 site = Site.objects.filter(is_default_site=True).first()
 host = site.hostname if site else ""
-if "stage" not in host and os.environ.get("QA_FORCE") != "1":
+# The Wagtail site record may carry the production hostname even on staging, so
+# also look at the hosts this Django instance serves.
+hosts = [host, *getattr(settings, "ALLOWED_HOSTS", []),
+         str(getattr(settings, "WAGTAILADMIN_BASE_URL", "") or "")]
+if not any("stage" in h for h in hosts) and os.environ.get("QA_FORCE") != "1":
     raise SystemExit(
-        f"Refusing to run: default site hostname is {host!r}, not a staging host. "
-        "Set QA_FORCE=1 only if you are sure this is staging."
+        f"Refusing to run: no staging host in site hostname / ALLOWED_HOSTS / "
+        f"WAGTAILADMIN_BASE_URL ({hosts!r}). Set QA_FORCE=1 only if you are sure "
+        "this is staging."
     )
 
 needed = {g for a in ACCOUNTS for g in a["groups"]}
