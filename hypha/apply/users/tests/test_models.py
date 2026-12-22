@@ -4,7 +4,13 @@ from django.contrib.auth.models import Group
 from django.test import TestCase, override_settings
 from django.utils import translation
 
-from ..models import ConfirmAccessToken, PendingSignup, User
+from hypha.apply.funds.models import ApplicationSubmission, AssignedReviewers
+from hypha.apply.funds.tests.factories import (
+    ApplicationSubmissionFactory,
+    AssignedReviewersFactory,
+)
+
+from ..models import User
 from ..roles import (
     APPROVER_GROUP_NAME,
     TEAMADMIN_GROUP_NAME,
@@ -109,11 +115,6 @@ class TestUserModel(TestCase):
         user = UserFactory(full_name="Bob Smith")
         self.assertEqual(str(user), "Bob Smith")
 
-    def test_repr(self):
-        user = UserFactory(full_name="Bob Smith", email="bob@example.com")
-        self.assertIn("Bob Smith", repr(user))
-        self.assertIn("bob@example.com", repr(user))
-
     def test_get_absolute_url(self):
         user = UserFactory()
         url = user.get_absolute_url()
@@ -190,6 +191,49 @@ class TestUserModel(TestCase):
         superuser = SuperUserFactory()
         self.assertTrue(superuser.is_apply_staff_admin)
 
+    def test_delete_user_with_submissions_sharing_a_reviewer(self):
+        applicant = ApplicantFactory()
+        reviewer = ReviewerFactory()
+        submissions = ApplicationSubmissionFactory.create_batch(2, user=applicant)
+        for submission in submissions:
+            AssignedReviewersFactory(submission=submission, reviewer=reviewer)
+
+        applicant.delete()
+
+        self.assertFalse(User.objects.filter(pk=applicant.pk).exists())
+        self.assertFalse(ApplicationSubmission.objects.exists())
+        self.assertFalse(AssignedReviewers.objects.exists())
+
+
+class TestHasUsablePassword(TestCase):
+    def test_true_with_password(self):
+        self.assertTrue(UserFactory().has_usable_password())
+
+    def test_false_with_empty_password(self):
+        """Users created in the Wagtail admin are saved with an empty password."""
+        self.assertFalse(User(email="a@example.com", password="").has_usable_password())
+
+    def test_false_with_unusable_password(self):
+        user = User(email="a@example.com")
+        user.set_unusable_password()
+        self.assertFalse(user.has_usable_password())
+
+
+class TestGetOrCreateAndNotify(TestCase):
+    def test_new_user_has_no_usable_password(self):
+        user, created = User.objects.get_or_create_and_notify(email="new@example.com")
+        self.assertTrue(created)
+        user.refresh_from_db()
+        self.assertFalse(user.has_usable_password())
+
+    def test_supplied_password_is_used(self):
+        user, created = User.objects.get_or_create_and_notify(
+            email="new@example.com", password="a-supplied-password"
+        )
+        self.assertTrue(created)
+        user.refresh_from_db()
+        self.assertTrue(user.check_password("a-supplied-password"))
+
 
 class TestUserManagerCreateUser(TestCase):
     def test_create_user_sets_defaults(self):
@@ -217,18 +261,3 @@ class TestUserManagerCreateUser(TestCase):
             User.objects.create_superuser(
                 email="su@example.com", password="pass", is_superuser=False
             )
-
-
-class TestPendingSignup(TestCase):
-    def test_str_includes_email(self):
-        signup = PendingSignup.objects.create(
-            email="pending@example.com", token="abc123token456"
-        )
-        self.assertIn("pending@example.com", str(signup))
-
-
-class TestConfirmAccessToken(TestCase):
-    def test_str_includes_user_email(self):
-        user = UserFactory(email="tokenuser@example.com")
-        token = ConfirmAccessToken.objects.create(user=user, token="123456")
-        self.assertIn("tokenuser@example.com", str(token))

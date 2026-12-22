@@ -1,12 +1,8 @@
-from django.conf import settings
 from django.core.exceptions import PermissionDenied
 from django.http import (
     Http404,
-    HttpRequest,
-    HttpResponse,
     HttpResponseRedirect,
 )
-from django.shortcuts import redirect
 from django.templatetags.static import static
 from django.urls import reverse_lazy
 from django.utils import timezone
@@ -42,15 +38,23 @@ from ..permissions import (
 )
 from ..workflows import DRAFT_STATE
 
-if settings.APPLICATION_TRANSLATIONS_ENABLED:
-    from hypha.apply.translate.utils import (
-        get_lang_name,
-        get_translation_params,
-        translate_application_form_data,
-    )
+
+class SubmissionDetailQuerysetMixin:
+    def get_queryset(self):
+        # The detail page shows the live revision's timestamp and author. Load
+        # them with the submission, but not the revision's form_data, loading
+        # that also loads the submission again to deserialise it.
+        return (
+            super()
+            .get_queryset()
+            .select_related("live_revision__author")
+            .defer("live_revision__form_data")
+        )
 
 
-class AdminSubmissionDetailView(ActivityContextMixin, DetailView):
+class AdminSubmissionDetailView(
+    SubmissionDetailQuerysetMixin, ActivityContextMixin, DetailView
+):
     template_name_suffix = "_admin_detail"
     model = ApplicationSubmission
 
@@ -71,38 +75,12 @@ class AdminSubmissionDetailView(ActivityContextMixin, DetailView):
         redirect = SubmissionSealedView.should_redirect(request, submission)
         return redirect or super().dispatch(request, *args, **kwargs)
 
-    if settings.APPLICATION_TRANSLATIONS_ENABLED:
-
-        def get(self, request: HttpRequest, *args, **kwargs) -> HttpResponse:
-            self.object = self.get_object()
-
-            extra_context = {}
-
-            # Check for language params - if they exist and are valid then update the context
-            if lang_params := get_translation_params(request=request):
-                from_lang, to_lang = lang_params
-                try:
-                    self.object.form_data = translate_application_form_data(
-                        self.object, from_lang, to_lang
-                    )
-                    extra_context.update(
-                        {
-                            "from_lang_name": get_lang_name(from_lang),
-                            "to_lang_name": get_lang_name(to_lang),
-                        }
-                    )
-                except ValueError:
-                    # Language package isn't valid or installed, redirect to the submission w/o params
-                    return redirect(self.object.get_absolute_url())
-
-            context = self.get_context_data(object=self.object, **extra_context)
-            return self.render_to_response(context)
-
     def get_context_data(self, **kwargs):
         other_submissions = (
             self.model.objects.filter(user=self.object.user)
             .current()
             .exclude(id=self.object.id)
+            .select_related("page", "round")
             .order_by("-submit_time")
         )
         if self.object.next:
@@ -116,7 +94,9 @@ class AdminSubmissionDetailView(ActivityContextMixin, DetailView):
         )
 
 
-class ReviewerSubmissionDetailView(ActivityContextMixin, DetailView):
+class ReviewerSubmissionDetailView(
+    SubmissionDetailQuerysetMixin, ActivityContextMixin, DetailView
+):
     template_name_suffix = "_reviewer_detail"
     model = ApplicationSubmission
 
@@ -142,7 +122,9 @@ class ReviewerSubmissionDetailView(ActivityContextMixin, DetailView):
         return super().dispatch(request, *args, **kwargs)
 
 
-class CommunitySubmissionDetailView(ActivityContextMixin, DetailView):
+class CommunitySubmissionDetailView(
+    SubmissionDetailQuerysetMixin, ActivityContextMixin, DetailView
+):
     template_name_suffix = "_community_detail"
     model = ApplicationSubmission
 
@@ -169,7 +151,9 @@ class CommunitySubmissionDetailView(ActivityContextMixin, DetailView):
         return super().dispatch(request, *args, **kwargs)
 
 
-class ApplicantSubmissionDetailView(ActivityContextMixin, DetailView):
+class ApplicantSubmissionDetailView(
+    SubmissionDetailQuerysetMixin, ActivityContextMixin, DetailView
+):
     model = ApplicationSubmission
 
     def get_object(self):

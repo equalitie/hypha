@@ -3,7 +3,6 @@ from django.conf import settings
 from django.contrib import admin
 from django.urls import include, path, re_path
 from two_factor.urls import urlpatterns as tf_urls
-from two_factor.views import LoginView
 from wagtail import urls as wagtail_urls
 from wagtail.admin import urls as wagtailadmin_urls
 from wagtail.contrib.sitemaps.views import sitemap
@@ -12,7 +11,7 @@ from wagtail.images.views.serve import ServeView
 
 from hypha.apply.dashboard import urls as dashboard_urls
 from hypha.apply.users.urls import urlpatterns as user_urls
-from hypha.apply.users.views import become, oauth_complete
+from hypha.apply.users.views import become, login_redirect_view
 from hypha.apply.utils.views import custom_wagtail_page_delete
 from hypha.home.views import home
 
@@ -25,27 +24,25 @@ urlpatterns = [
     path("activity/", include("hypha.apply.activity.urls", "activity")),
     path("api/", include(api_urls)),
     path("todo/", include("hypha.apply.todo.urls", "todo")),
+    # Replace the Wagtail and Django admin login views, they do not handle 2FA.
+    # These must come before the admin url includes to shadow their login views.
+    path("admin/login/", login_redirect_view),
+    path("_util/login/", login_redirect_view),
+    path("django-admin/login/", login_redirect_view),
     path("django-admin/", admin.site.urls),
-    path(
-        "admin/login/",
-        LoginView.as_view(
-            template_name="users/login.html", redirect_authenticated_user=True
-        ),
-        name="wagtailadmin_login",
-    ),
     path("admin/pages/<int:page_id>/delete/", custom_wagtail_page_delete),
     path("admin/", include(wagtailadmin_urls)),
     path("documents/", include(wagtaildocs_urls)),
     path("dashboard/", include(dashboard_urls)),
     path("sitemap.xml", sitemap),
     path("upload/", include("django_file_form.tus.urls")),
-    # path("complete/<str:backend>/", oauth_complete, name=f"{settings.SOCIAL_AUTH_URL_NAMESPACE}:complete"),
     path(
         "", include("social_django.urls", namespace=settings.SOCIAL_AUTH_URL_NAMESPACE)
     ),
+    # Replace the two factor login view, it lacks rate limiting.
+    path("account/login/", login_redirect_view),
     path("", include(tf_urls, "two_factor")),
     path("", include((user_urls, "users"))),
-    path("tinymce/", include("tinymce.urls")),
     path("health/", health, name="health"),
 ]
 
@@ -89,15 +86,6 @@ if settings.DEBUG:
         ),
         path("test500/", dj_default_views.server_error),
     ]
-
-# Override the social auth `<SOCIAL_NAMESPACE>:complete` to allow for extending the OAuth session
-urlpatterns = [
-    path(
-        "complete/<str:backend>/",
-        oauth_complete,
-        name=f"{settings.SOCIAL_AUTH_URL_NAMESPACE}:complete",
-    )
-] + urlpatterns
 
 urlpatterns += [
     re_path(

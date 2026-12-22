@@ -6,7 +6,7 @@ import os
 
 import dj_database_url
 import djp
-from environs import env
+from environs import EnvValidationError, env
 
 from .django import *  # noqa
 
@@ -210,8 +210,12 @@ SUBMISSIONS_COAPPLICANT_INVITES_LIMIT = env.int(
 TRANSITION_AFTER_ASSIGNED = env.bool("TRANSITION_AFTER_ASSIGNED", False)
 
 # Should submission automatically transition after n number of reviews.
-# Possible values are: False, 1,2,3,…
-TRANSITION_AFTER_REVIEWS = env.bool("TRANSITION_AFTER_REVIEWS", False)
+# Possible values are: 0 (off), 1, 2, 3, …
+try:
+    TRANSITION_AFTER_REVIEWS = env.int("TRANSITION_AFTER_REVIEWS", 0)
+except EnvValidationError:
+    # Backwards compatibility: "true" was the same as 1 and "false" as 0.
+    TRANSITION_AFTER_REVIEWS = int(env.bool("TRANSITION_AFTER_REVIEWS"))
 
 # Default visibility for reviews.
 REVIEW_VISIBILITY_DEFAULT = env.str("REVIEW_VISIBILITY_DEFAULT", "private")
@@ -243,10 +247,6 @@ DATABASES = {
     )
 }
 
-# https://docs.djangoproject.com/en/4.1/ref/settings/#conn-health-checks
-# Setting this to True, as we are using a non-zero valve for conn_max_age in dj_database_url.config
-CONN_HEALTH_CHECKS = env.bool("CONN_HEALTH_CHECKS", True)
-
 # Language code in standard language id format: en, en-gb, en-us
 # The corresponding locale dir is named: en, en_GB, en_US
 # Make sure the set lang code is included in LANGUAGES setting.
@@ -270,10 +270,6 @@ if LANGUAGE_SWITCHER:
 else:
     LANGUAGES = [("en", "English")]
 
-# Machine translation settings
-# NOTE: Ensure the packages in `requirements/translate.txt` have been installed!
-APPLICATION_TRANSLATIONS_ENABLED = env.bool("APPLICATION_TRANSLATIONS_ENABLED", False)
-
 # Number of seconds that password reset are valid (default 900, 15 minutes).
 PASSWORD_RESET_TIMEOUT = env.int("PASSWORD_RESET_TIMEOUT", 900)
 
@@ -286,6 +282,12 @@ PASSWORDLESS_LOGIN_TIMEOUT = env.int("PASSWORDLESS_LOGIN_TIMEOUT", 900)
 # Timeout for passwordless signup links (default 900, 15 minutes).
 PASSWORDLESS_SIGNUP_TIMEOUT = env.int("PASSWORDLESS_SIGNUP_TIMEOUT", 900)
 
+# Number of seconds that co-applicant invite links are valid (default 259200, 3 days).
+COAPPLICANT_INVITE_TIMEOUT = env.int("COAPPLICANT_INVITE_TIMEOUT", 60 * 60 * 24 * 3)
+
+# Number of seconds that email change confirmation links are valid (default 900, 15 minutes).
+EMAIL_CHANGE_TIMEOUT = env.int("EMAIL_CHANGE_TIMEOUT", 900)
+
 # Enable users to create accounts without submitting an application.
 ENABLE_PUBLIC_SIGNUP = env.bool("ENABLE_PUBLIC_SIGNUP", True)
 
@@ -293,9 +295,6 @@ ENABLE_PUBLIC_SIGNUP = env.bool("ENABLE_PUBLIC_SIGNUP", True)
 # with ENABLE_PUBLIC_SIGNUP
 # @deprecated: This setting is deprecated and will be removed in a future release.
 FORCE_LOGIN_FOR_APPLICATION = env.bool("FORCE_LOGIN_FOR_APPLICATION", True)
-
-# Seconds to enter password on password page while email change/2FA change (default 120, 2 minutes).
-PASSWORD_PAGE_TIMEOUT = env.int("PASSWORD_PAGE_TIMEOUT", 120)
 
 #  Template engines and options to be used with Django.
 TEMPLATES = [
@@ -347,15 +346,6 @@ SERVER_EMAIL = DEFAULT_FROM_EMAIL = env.str("SERVER_EMAIL", None)
 
 # Cache settings
 
-# Set max-age header.
-CACHE_CONTROL_MAX_AGE = env.int("CACHE_CONTROL_MAX_AGE", 3600)
-
-# Set s-max-age header that is used by reverse proxy/front end cache.
-CACHE_CONTROL_S_MAXAGE = env.int("CACHE_CONTROL_S_MAXAGE", 3600)
-
-# Set feed cache timeout (automatic cache refresh).
-FEED_CACHE_TIMEOUT = 600
-
 # Set X-Frame-Options header for every outgoing HttpResponse
 X_FRAME_OPTIONS = "SAMEORIGIN"
 
@@ -404,7 +394,9 @@ MEDIA_URL = env.str("MEDIA_URL", "/media/")
 
 # Wagtail settings
 
-WAGTAIL_FRONTEND_LOGIN_URL = "/auth/"
+# Send Wagtail logins (private pages, admin and admin logout) to the Hypha login view.
+WAGTAIL_FRONTEND_LOGIN_URL = LOGIN_URL  # noqa: F405
+WAGTAILADMIN_LOGIN_URL = LOGIN_URL  # noqa: F405
 WAGTAIL_SITE_NAME = "hypha"
 WAGTAILIMAGES_IMAGE_MODEL = "images.CustomImage"
 WAGTAILIMAGES_FEATURE_DETECTION_ENABLED = False
@@ -455,6 +447,11 @@ if env.str("CLOUDFLARE_BEARER_TOKEN", None) and env.str("CLOUDFLARE_API_ZONEID")
 
 # Social Auth settings
 
+# OAuth logins get the same default as long session age, set only when the login succeeds.
+SOCIAL_AUTH_MAX_SESSION_LENGTH = env.int(
+    "SOCIAL_AUTH_MAX_SESSION_LENGTH", 60 * 60 * 24 * 7 * 2
+)  # 2 weeks
+
 # Set the Google OAuth2 credentials in ENV variables or local.py
 # To create a new set of credentials, go to https://console.developers.google.com/apis/credentials
 # Make sure the Google+ API is enabled for your API project
@@ -493,7 +490,6 @@ SOCIAL_AUTH_PIPELINE = (
     "social_core.pipeline.user.create_user",
     "social_core.pipeline.social_auth.associate_user",
     "social_core.pipeline.social_auth.load_extra_data",
-    "social_core.pipeline.user.user_details",
 )
 
 # NH3 Settings
@@ -561,9 +557,6 @@ NH3_STRIP_COMMENTS = True
 TINYMCE_EXTRA_MEDIA = {
     "js": ["js/tinymce-dark-mode.js", "js/tinymce-word-count.js"],
 }
-# COMPRESSOR setting does not work but would be good to have in place.
-# TINYMCE_JS_ROOT = os.path.join(STATIC_URL, "tinymce")
-# TINYMCE_COMPRESSOR = True
 
 
 # Hijack Settings
@@ -625,9 +618,8 @@ if env.str("AWS_STORAGE_BUCKET_NAME", None):
     AWS_PRIVATE_BUCKET_NAME = env.str(
         "AWS_PRIVATE_BUCKET_NAME", AWS_STORAGE_BUCKET_NAME
     )
-    AWS_S3_CUSTOM_DOMAIN = env.str("AWS_S3_CUSTOM_DOMAIN", None)
     AWS_PRIVATE_CUSTOM_DOMAIN = env.str("AWS_PRIVATE_CUSTOM_DOMAIN", None)
-    AWS_QUERYSTRING_EXPIRE = env.str("AWS_QUERYSTRING_EXPIRE", None)
+    AWS_QUERYSTRING_EXPIRE = env.int("AWS_QUERYSTRING_EXPIRE", 3600)
     AWS_PUBLIC_CUSTOM_DOMAIN = env.str("AWS_PUBLIC_CUSTOM_DOMAIN", None)
     INSTALLED_APPS += ("storages",)
 
@@ -636,7 +628,6 @@ if env.str("AWS_STORAGE_BUCKET_NAME", None):
 
 APPLY_NAV_MENU_ITEMS = env.json("APPLY_NAV_MENU_ITEMS", {})
 APPLY_NAV_SUBMISSIONS_ITEMS = env.json("APPLY_NAV_SUBMISSIONS_ITEMS", {})
-APPLY_NAV_PROJECTS_ITEMS = env.json("APPLY_NAV_PROJECTS_ITEMS", {})
 
 # Basic auth settings
 if env.bool("BASIC_AUTH_ENABLED", False):
@@ -674,7 +665,6 @@ WAGTAILADMIN_BASE_URL = env.str("WAGTAILADMIN_BASE_URL", None) or (
 SECURE_SSL_REDIRECT = env.bool("SECURE_SSL_REDIRECT", True)
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_HSTS_SECONDS = env.int("SECURE_HSTS_SECONDS", None)
-SECURE_BROWSER_XSS_FILTER = env.bool("SECURE_BROWSER_XSS_FILTER", True)
 SECURE_CONTENT_TYPE_NOSNIFF = env.bool("SECURE_CONTENT_TYPE_NOSNIFF", True)
 SECURE_REFERRER_POLICY = env.str(
     "SECURE_REFERRER_POLICY", "strict-origin-when-cross-origin"

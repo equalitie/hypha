@@ -8,6 +8,7 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AnonymousUser
 from django.core import mail
 from django.core.exceptions import ValidationError
+from django.shortcuts import resolve_url
 from django.test import TestCase, override_settings
 from django.urls import reverse
 
@@ -18,12 +19,13 @@ from hypha.apply.funds.models import (
     AssignedReviewers,
     Reminder,
 )
+from hypha.apply.funds.models.reviewer_role import ReviewerSettings
 from hypha.apply.funds.tests.factories.models import ScreeningStatusFactory
 from hypha.apply.funds.workflows.constants import DRAFT_STATE
 from hypha.apply.funds.workflows.registry import Request
 from hypha.apply.review.options import AGREE, MAYBE, NO
 from hypha.apply.review.tests.factories import ReviewFactory, ReviewOpinionFactory
-from hypha.apply.users.tests.factories import StaffFactory
+from hypha.apply.users.tests.factories import ReviewerFactory, StaffFactory
 from hypha.apply.utils.testing import make_request
 
 from .factories import (
@@ -409,50 +411,95 @@ class TestApplicationSubmission(TestCase):
         submission = self.make_submission(user__email=email)
         self.assertEqual(submission.email, email)
 
-    def test_can_get_ordered_qs(self):
-        # Emails are created sequentially
-        submission_a = self.make_submission()
-        submission_b = self.make_submission(round=submission_a.round)
-        submissions = [submission_a, submission_b]
-        self.assertEqual(
-            list(ApplicationSubmission.objects.order_by("id")),
-            submissions,
-        )
-
-    def test_can_get_reverse_ordered_qs(self):
-        submission_a = self.make_submission()
-        submission_b = self.make_submission(round=submission_a.round)
-        submissions = [submission_b, submission_a]
-        self.assertEqual(
-            list(ApplicationSubmission.objects.order_by("-id")),
-            submissions,
-        )
-
     def test_richtext_in_char_is_removed_for_search(self):
         text = "I am text"
         rich_text = f"<b>{text}</b>"
         submission = self.make_submission(form_data__char=rich_text)
-        self.assertNotIn(rich_text, submission.search_data)
-        self.assertIn(text, submission.search_data)
+        self.assertNotIn(rich_text, " ".join(submission.get_searchable_contents()))
+        self.assertIn(text, " ".join(submission.get_searchable_contents()))
 
     def test_richtext_is_removed_for_search(self):
         text = "I am text"
         rich_text = f"<b>{text}</b>"
         submission = self.make_submission(form_data__rich_text=rich_text)
-        self.assertNotIn(rich_text, submission.search_data)
-        self.assertIn(text, submission.search_data)
+        self.assertNotIn(rich_text, " ".join(submission.get_searchable_contents()))
+        self.assertIn(text, " ".join(submission.get_searchable_contents()))
 
     def test_choices_added_for_search(self):
         choices = ["blah", "foo"]
         submission = self.make_submission(
             form_fields__radios__choices=choices, form_data__radios=["blah"]
         )
-        self.assertIn("blah", submission.search_data)
+        self.assertIn("blah", " ".join(submission.get_searchable_contents()))
 
     def test_number_not_in_search(self):
         value = 12345
         submission = self.make_submission(form_data__number=value)
-        self.assertNotIn(str(value), submission.search_data)
+        self.assertNotIn(str(value), " ".join(submission.get_searchable_contents()))
+
+    def test_search_matches_form_answers(self):
+        submission = self.make_submission(form_data__char="Mycelium network")
+        self.make_submission(round=submission.round, form_data__char="Unrelated")
+        self.assertEqual(
+            list(ApplicationSubmission.objects.search("mycelium")), [submission]
+        )
+
+    def test_new_submission_indexed_with_public_id(self):
+        # A prefix makes the id a unique search token, a bare number could also
+        # match numbers in the other submission's generated form data.
+        submission = self.make_submission(round__submission_id_prefix="HYPHA")
+        self.make_submission(round=submission.round)
+        self.assertEqual(
+            list(ApplicationSubmission.objects.search(submission.public_id)),
+            [submission],
+        )
+
+    def test_missing_public_id_saved_and_indexed(self):
+        submission = self.make_submission(round__submission_id_prefix="HYPHA")
+        public_id = submission.public_id
+        ApplicationSubmission.objects.filter(pk=submission.pk).update(
+            public_id=None, search_document=None
+        )
+
+        ApplicationSubmission.objects.get(pk=submission.pk).save()
+
+        submission.refresh_from_db()
+        self.assertEqual(submission.public_id, public_id)
+        self.assertEqual(
+            list(ApplicationSubmission.objects.search(public_id)), [submission]
+        )
+
+    def test_missing_named_fields_still_indexed(self):
+        submission = self.make_submission(form_data__char="Mycelium network")
+        for field in ["title", "full_name", "email"]:
+            submission.form_data.pop(field)
+
+        submission.save()
+
+        self.assertEqual(
+            list(ApplicationSubmission.objects.search("mycelium")), [submission]
+        )
+
+    def test_public_id_given_on_create_is_kept(self):
+        submission = self.make_submission(
+            public_id="LEGACY-42", round__submission_id_prefix="HYPHA"
+        )
+        submission.refresh_from_db()
+        self.assertEqual(submission.public_id, "LEGACY-42")
+        self.assertEqual(
+            list(ApplicationSubmission.objects.search("LEGACY-42")), [submission]
+        )
+
+    def test_failed_create_leaves_no_submission(self):
+        round = RoundFactory()
+        count = ApplicationSubmission.objects.count()
+        # Fail after the first insert, before the final save indexes it.
+        with patch.object(
+            AssignedReviewers.objects, "bulk_create_reviewers", side_effect=RuntimeError
+        ):
+            with self.assertRaises(RuntimeError):
+                self.make_submission(round=round)
+        self.assertEqual(ApplicationSubmission.objects.count(), count)
 
     def test_file_gets_uploaded(self):
         filename = "test_image.png"
@@ -507,7 +554,7 @@ class TestApplicationSubmission(TestCase):
 
     def test_dont_create_revision_on_data_same(self):
         submission = ApplicationSubmissionFactory()
-        submission.create_revision()
+        self.assertIsNone(submission.create_revision())
         self.assertEqual(submission.revisions.count(), 1)
         self.assertDictEqual(submission.live_revision.form_data, submission.form_data)
 
@@ -800,6 +847,23 @@ class TestRequestForPartners(TestCase):
         self.assertContains(response, "Submit")
 
 
+@override_settings(FORCE_LOGIN_FOR_APPLICATION=True)
+class TestForceLoginForApplication(TestCase):
+    def test_anonymous_redirected_to_login_url(self):
+        fund = FundTypeFactory()
+        RoundFactory(parent=fund, now=True)
+        lab = LabFactory()
+        login_url = resolve_url(settings.LOGIN_URL)
+        for page in [fund, lab]:
+            with self.subTest(page=page):
+                response = self.client.get(page.url)
+                self.assertRedirects(
+                    response,
+                    f"{login_url}?next={page.url}",
+                    fetch_redirect_response=False,
+                )
+
+
 class TestForTableQueryset(TestCase):
     def test_assigned_but_not_reviewed(self):
         staff = StaffFactory()
@@ -908,12 +972,6 @@ class TestForTableQueryset(TestCase):
 
 
 class TestReminderModel(TestCase):
-    def test_can_save_reminder(self):
-        submission = ApplicationSubmissionFactory()
-        reminder = ReminderFactory(submission=submission)
-        self.assertEqual(submission, reminder.submission)
-        self.assertFalse(reminder.sent)
-
     def test_check_default_action(self):
         reminder = ReminderFactory()
         self.assertEqual(reminder.action, Reminder.REVIEW)
@@ -944,6 +1002,7 @@ class TestAsJsonMixin(TestCase):
         self.assertEqual(result["next_deadline"], "")
 
     def test_as_json_deadline_hidden_when_show_deadline_false(self):
+        TodayRoundFactory(parent=self.fund)
         self.fund.show_deadline = False
         self.fund.save()
         # Invalidate cached_property
@@ -963,6 +1022,37 @@ class TestAsJsonMixin(TestCase):
     def test_as_json_image_empty_string_when_no_image(self):
         result = self.fund.as_json
         self.assertEqual(result["image"], "")
+
+
+class TestSubmissionReviewedByQueryset(TestCase):
+    def setUp(self):
+        self.reviewer = ReviewerFactory()
+        self.reviewed = ApplicationSubmissionFactory()
+        self.draft_reviewed = ApplicationSubmissionFactory()
+        self.not_reviewed = ApplicationSubmissionFactory()
+        ReviewFactory(submission=self.reviewed, author__reviewer=self.reviewer)
+        ReviewFactory(
+            submission=self.draft_reviewed,
+            author__reviewer=self.reviewer,
+            is_draft=True,
+        )
+
+    def test_reviewed_by_excludes_draft_reviews(self):
+        self.assertQuerySetEqual(
+            ApplicationSubmission.objects.reviewed_by(self.reviewer),
+            [self.reviewed],
+        )
+
+    def test_reviewer_settings_reviewed_includes_draft_reviews(self):
+        # Reviewers keep access to submissions with a draft review so they can finish it.
+        reviewer_settings = ReviewerSettings(submission="reviewed", use_settings=True)
+        self.assertQuerySetEqual(
+            ApplicationSubmission.objects.for_reviewer_settings(
+                self.reviewer, reviewer_settings
+            ),
+            [self.reviewed, self.draft_reviewed],
+            ordered=False,
+        )
 
 
 class TestAssignedReviewersQuerySet(TestCase):
@@ -988,3 +1078,23 @@ class TestAssignedReviewersQuerySet(TestCase):
         ReviewOpinionFactory(review=review1, author=reviewer2, opinion=AGREE)
         self.assertEqual(AssignedReviewers.objects.reviewed().count(), 2)
         self.assertEqual(AssignedReviewers.objects.reviewed().review_order().count(), 1)
+
+
+class TestAssignedReviewersDeletion(TestCase):
+    def setUp(self):
+        self.reviewer = StaffFactory()
+        self.submissions = ApplicationSubmissionFactory.create_batch(2)
+        for submission in self.submissions:
+            AssignedReviewersFactory(submission=submission, reviewer=self.reviewer)
+
+    def test_delete_reviewer_assigned_to_multiple_submissions(self):
+        self.reviewer.delete()
+
+        self.assertFalse(AssignedReviewers.objects.exists())
+
+    def test_bulk_delete_submissions_sharing_a_reviewer(self):
+        ApplicationSubmission.objects.filter(
+            pk__in=[submission.pk for submission in self.submissions]
+        ).delete()
+
+        self.assertFalse(AssignedReviewers.objects.exists())

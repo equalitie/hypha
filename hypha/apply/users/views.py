@@ -1,15 +1,17 @@
-import datetime
 import time
 from typing import Any
 from urllib.parse import urlencode
 
 from django.conf import settings
 from django.contrib import messages
-from django.contrib.auth import get_user_model, login, update_session_auth_hash
+from django.contrib.auth import (
+    get_user_model,
+    login,
+    update_session_auth_hash,
+)
 from django.contrib.auth.decorators import login_required, permission_required
 from django.contrib.auth.forms import SetPasswordForm
-from django.contrib.auth.tokens import PasswordResetTokenGenerator
-from django.contrib.auth.views import INTERNAL_RESET_SESSION_TOKEN
+from django.contrib.auth.views import INTERNAL_RESET_SESSION_TOKEN, redirect_to_login
 from django.contrib.auth.views import (
     PasswordResetConfirmView as DjPasswordResetConfirmView,
 )
@@ -17,7 +19,8 @@ from django.contrib.auth.views import PasswordResetView as DjPasswordResetView
 from django.contrib.messages.views import SuccessMessageMixin
 from django.contrib.sites.shortcuts import get_current_site
 from django.core.exceptions import PermissionDenied
-from django.core.signing import TimestampSigner, dumps, loads
+from django.core.signing import TimestampSigner
+from django.db import IntegrityError
 from django.http import HttpRequest, HttpResponse, HttpResponseRedirect
 from django.shortcuts import Http404, get_object_or_404, redirect, render
 from django.template.loader import render_to_string
@@ -25,11 +28,8 @@ from django.template.response import TemplateResponse
 from django.urls import reverse, reverse_lazy
 from django.utils import timezone
 from django.utils.decorators import method_decorator
-from django.utils.encoding import force_str
-from django.utils.http import urlsafe_base64_decode
 from django.utils.translation import gettext_lazy as _
 from django.views.decorators.cache import never_cache
-from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.debug import sensitive_post_parameters
 from django.views.decorators.http import require_POST
 from django.views.generic import UpdateView
@@ -37,18 +37,17 @@ from django.views.generic.base import TemplateView
 from django.views.generic.edit import FormView
 from django_htmx.http import HttpResponseClientRedirect
 from django_otp import devices_for_user
+from django_ratelimit.core import is_ratelimited
 from django_ratelimit.decorators import ratelimit
+from django_ratelimit.exceptions import Ratelimited
 from formtools.wizard.forms import ManagementForm as WizardManagementForm
 from hijack.views import AcquireUserView
-from social_django.utils import psa
-from social_django.views import complete
 from two_factor.forms import AuthenticationTokenForm, BackupTokenForm
 from two_factor.utils import default_device, get_otpauth_url, totp_digits
 from two_factor.views import BackupTokensView as TwoFactorBackupTokensView
 from two_factor.views import DisableView as TwoFactorDisableView
 from two_factor.views import LoginView as TwoFactorLoginView
 from two_factor.views import SetupView as TwoFactorSetupView
-from wagtail.admin.views.account import password_management_enabled
 from wagtail.models import Site
 from wagtail.users.views.users import change_user_perm
 
@@ -65,19 +64,35 @@ from .forms import (
     PasswordlessAuthForm,
     ProfileForm,
 )
-from .models import ConfirmAccessToken, PendingSignup
+from .models import ConfirmAccessToken
 from .services import PasswordlessAuthService
-from .tokens import PasswordlessLoginTokenGenerator, PasswordlessSignupTokenGenerator
+from .tokens import (
+    ActivationTokenGenerator,
+    EmailChangeTokenGenerator,
+    PasswordlessLoginTokenGenerator,
+    PasswordlessSignupTokenGenerator,
+    PasswordResetLinkTokenGenerator,
+)
 from .utils import (
     generate_numeric_token,
+    get_email_context,
+    get_other_sessions,
     get_redirect_url,
     get_zoneinfo,
+    humanize_timeout,
     login_ratelimit_key,
     send_activation_email,
     send_confirmation_email,
+    send_email_in_use_email,
 )
 
 User = get_user_model()
+
+# Differs from EmailChangeTokenGenerator.key_salt, so a value signed for one
+# step of the email change flow is never accepted by the other.
+EMAIL_CHANGE_REQUEST_SALT = "hypha.users.email_change.request"
+# Session key holding the last email change request that mails were sent for.
+EMAIL_CHANGE_SENT_SESSION_KEY = "email_change_sent"
 
 
 @method_decorator(
@@ -113,6 +128,30 @@ class LoginView(TwoFactorLoginView):
         return super().post(*args, **kwargs)
 
 
+@never_cache
+def login_redirect_view(request: HttpRequest) -> HttpResponseRedirect:
+    """Replace third party login views, they lack 2FA or rate limiting.
+
+    Anonymous users are sent to the Hypha login view. Authenticated users lack
+    access to whatever sent them here, send them to the dashboard instead of
+    bouncing back and forth. Only a safe "next" parameter is passed on.
+    """
+    if request.user.is_authenticated:
+        return redirect(settings.LOGIN_REDIRECT_URL)
+    if next_url := get_redirect_url(request, "next"):
+        return redirect_to_login(next_url)
+    return redirect(settings.LOGIN_URL)
+
+
+def can_set_password(user) -> bool:
+    """Users without a usable password may set one, unless they log in via OAuth.
+
+    OAuth users authenticate via their provider, so they are not offered a
+    password.
+    """
+    return not user.has_usable_password() and not user.social_auth.exists()
+
+
 @method_decorator(login_required, name="dispatch")
 class AccountView(SuccessMessageMixin, UpdateView):
     form_class = ProfileForm
@@ -129,15 +168,22 @@ class AccountView(SuccessMessageMixin, UpdateView):
 
     def form_valid(self, form):
         updated_email = form.cleaned_data["email"]
-        name = form.cleaned_data["full_name"]
-        slack = form.cleaned_data.get("slack", "")
-        user = get_object_or_404(User, id=self.request.user.id)
-        if user.email != updated_email:
-            base_url = reverse("users:email_change_confirm_password")
-            query_dict = {"updated_email": updated_email, "name": name, "slack": slack}
+        # form.initial is populated from the instance before validation copies
+        # the submitted values onto it, so it still holds the stored email.
+        current_email = form.initial["email"]
+        if current_email != updated_email:
+            # Check if other profile fields are changed and if so save them.
+            if set(form.changed_data) - {"email"}:
+                # Keep the stored email, the new one only takes effect after confirmation.
+                form.instance.email = current_email
+                form.save()
+                messages.success(self.request, self.success_message)
 
-            signer = TimestampSigner()
-            signed_value = signer.sign(dumps(query_dict))
+            base_url = reverse("users:email_change_confirm_password")
+            query_dict = {"pk": self.request.user.pk, "updated_email": updated_email}
+
+            signer = TimestampSigner(salt=EMAIL_CHANGE_REQUEST_SALT)
+            signed_value = signer.sign_object(query_dict)
             return redirect(
                 "{}?{}".format(base_url, urlencode({"value": signed_value}))
             )
@@ -147,13 +193,16 @@ class AccountView(SuccessMessageMixin, UpdateView):
         return reverse_lazy("users:account")
 
     def get_context_data(self, **kwargs):
-        show_change_password = (
-            password_management_enabled() and self.request.user.has_usable_password(),
-        )
+        user = self.request.user
+        has_other_sessions = any(get_other_sessions(self.request))
+
+        # Users with a usable password can always change it.
+        show_password_management = user.has_usable_password() or can_set_password(user)
 
         return super().get_context_data(
-            default_device=default_device(self.request.user),
-            show_change_password=show_change_password,
+            default_device=default_device(user),
+            has_other_sessions=has_other_sessions,
+            show_password_management=show_password_management,
             **kwargs,
         )
 
@@ -179,54 +228,93 @@ def hijack_view(request):
 
 @login_required
 def account_email_change(request):
-    if request.user.has_usable_password() and not request.is_elevated():
+    if not request.is_elevated():
         return redirect_to_elevate(request.get_full_path())
 
-    signer = TimestampSigner()
+    signed_value = request.GET.get("value")
     try:
-        unsigned_value = signer.unsign(
-            request.GET.get("value"), max_age=settings.PASSWORD_PAGE_TIMEOUT
+        # The window has to cover the elevate step as well, which for
+        # passwordless users means waiting for an emailed code.
+        value = TimestampSigner(salt=EMAIL_CHANGE_REQUEST_SALT).unsign_object(
+            signed_value, max_age=settings.PASSWORDLESS_LOGIN_TIMEOUT
         )
     except Exception:
+        value = None
+
+    # The value is bound to the user who requested the change, so a value made
+    # on one account cannot be replayed in another user's session.
+    if (
+        not isinstance(value, dict)
+        or value.get("pk") != request.user.pk
+        or not value.get("updated_email")
+    ):
         messages.error(
             request,
-            _("Password Page timed out. Try changing the email again."),
+            _(
+                "The email change request has expired or is invalid. Try changing the email again."
+            ),
         )
         return redirect("users:account")
-    value = loads(unsigned_value)
 
-    if slack := value["slack"] is not None:
-        request.user.slack = slack
+    current_email = request.user.email
+    updated_email = value["updated_email"]
+    if updated_email == current_email:
+        return redirect("users:account")
 
-    request.user.full_name = value["name"]
-    request.user.save()
+    # Reloading, or going back through the elevate page, must not send the same
+    # mails again. The session is kept per user and, unlike the cache, is not
+    # culled, so it reliably remembers the request handled last.
+    if request.session.get(EMAIL_CHANGE_SENT_SESSION_KEY) == signed_value:
+        # The mails are on their way, so show the same page as the first
+        # request did.
+        return redirect("users:confirm_link_sent")
 
-    if request.user.email != value["updated_email"]:
-        send_confirmation_email(
-            request.user,
-            signer.sign(
-                dumps({"updated_email": value["updated_email"], "id": request.user.id})
-            ),
-            updated_email=value["updated_email"],
-            site=Site.find_for_request(request),
-        )
+    # Only requests that send mails are counted, so the elevate redirect and
+    # reloads of a request already handled do not use up the allowance.
+    if is_ratelimited(
+        request,
+        group="users.account_email_change",
+        key="user",
+        rate=settings.DEFAULT_RATE_LIMIT,
+        increment=True,
+    ):
+        raise Ratelimited()
 
+    _send_email_change_mails(request, updated_email)
+    # Marked only once sent, so a request that failed can be retried.
+    request.session[EMAIL_CHANGE_SENT_SESSION_KEY] = signed_value
+    return redirect("users:confirm_link_sent")
+
+
+def _send_email_change_mails(request, updated_email):
+    # The old address is alerted before anything is sent to the new one, so it
+    # is always notified even if the confirmation mail bounces.
     # alert email
     request.user.email_user(
         subject=_("Alert! An attempt to update your email."),
         message=render_to_string(
-            "users/email_change/update_info_email.html",
-            {
-                "name": request.user.get_full_name(),
-                "username": request.user.get_username(),
-                "ORG_EMAIL": settings.ORG_EMAIL,
-                "ORG_SHORT_NAME": settings.ORG_SHORT_NAME,
-                "ORG_LONG_NAME": settings.ORG_LONG_NAME,
-            },
+            "users/email_change/update_info_email.txt",
+            get_email_context(user=request.user, unverified_email=updated_email),
         ),
         from_email=settings.DEFAULT_FROM_EMAIL,
     )
-    return redirect("users:confirm_link_sent")
+
+    if (
+        User.objects.filter(email__iexact=updated_email)
+        .exclude(pk=request.user.pk)
+        .exists()
+    ):
+        # Tell the owner of the address rather than the requesting user, so the
+        # response looks the same whether or not the address is registered.
+        send_email_in_use_email(
+            updated_email=updated_email, site=Site.find_for_request(request)
+        )
+    else:
+        send_confirmation_email(
+            request.user,
+            updated_email=updated_email,
+            site=Site.find_for_request(request),
+        )
 
 
 @method_decorator(login_required, name="dispatch")
@@ -262,82 +350,112 @@ def oauth(request):
 
 
 @method_decorator(login_required, name="dispatch")
+@method_decorator(never_cache, name="dispatch")
 class EmailChangeConfirmationView(TemplateView):
-    def get(self, request, *args, **kwargs):
-        user = self.get_user(kwargs.get("uidb64"))
-        value = self.unsigned(kwargs.get("token"))
+    template_name = "users/email_change/confirm.html"
 
-        # A non-dict `value` means an expired, tampered, or legacy-format token.
-        if not isinstance(value, dict):
+    def get(self, request, *args, **kwargs):
+        """Show a confirmation page — the change is only applied on POST.
+
+        Keeping the mutation off GET means mail scanners and link-preview bots
+        cannot complete the change by fetching the link.
+        """
+        updated_email = self.get_updated_email(request, kwargs.get("token"))
+        if not updated_email:
             return render(request, "users/email_change/invalid_link.html")
 
-        # Verify that the user who requested this change is the same as the current user
-        # ie. an attacker didn't swap out the uidb64 ID for another user's
-        if user and user.id != value.get("id"):
-            return redirect("users:account")
-        email = value.get("updated_email")
-        if user and email:
-            if user.email != email:
-                user.email = email
-                user.save()
-                messages.success(
-                    request,
-                    _("Your email has been successfully updated to {email}!").format(
-                        email=email
-                    ),
-                )
-            return redirect("users:account")
+        return self.render_to_response(
+            self.get_context_data(updated_email=updated_email)
+        )
 
-        return render(request, "users/email_change/invalid_link.html")
+    def post(self, request, *args, **kwargs):
+        email = self.get_updated_email(request, kwargs.get("token"))
+        if not email:
+            return render(request, "users/email_change/invalid_link.html")
 
-    def unsigned(self, token):
-        signer = TimestampSigner()
+        user = request.user
+
+        user.email = email
         try:
-            unsigned_value = signer.unsign(
-                token,
-                max_age=datetime.timedelta(seconds=settings.PASSWORD_RESET_TIMEOUT),
-            )
-        except Exception:
-            return False
-        return loads(unsigned_value)
+            user.save(update_fields=["email"])
+        except IntegrityError:
+            # Lost a race with another account claiming the same address.
+            # Respond exactly as for an invalid link, so this does not reveal
+            # that the address is registered.
+            user.refresh_from_db()
+            return render(request, "users/email_change/invalid_link.html")
 
-    def get_user(self, uidb64):
+        # Rotate the session key on this credential change.
+        request.session.cycle_key()
+
+        messages.success(
+            request,
+            _("Your email has been successfully updated to {email}!").format(
+                email=email
+            ),
+        )
+        return redirect("users:account")
+
+    def get_updated_email(self, request, token):
+        """Return the new email address if the token is valid for the current user.
+
+        The token must pass EmailChangeTokenGenerator.get_updated_email() and be for
+        an address no other account has. The generator's current email check
+        stops it being used again once the change is applied, for as long as
+        the user does not switch back to the address it was issued against.
         """
-        Given the verified uid, look up and return the
-        corresponding user account if it exists, or ``None`` if it
-        doesn't.
-        """
-        try:
-            user = User.objects.get(**{"pk": force_str(urlsafe_base64_decode(uidb64))})
-            return user
-        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
+        updated_email = EmailChangeTokenGenerator().get_updated_email(
+            request.user, token
+        )
+        if not updated_email:
             return None
+
+        # Another account may have claimed the address since the link was
+        # sent. Treat that like any other invalid link, so the response does
+        # not reveal that the address is registered.
+        if (
+            User.objects.filter(email__iexact=updated_email)
+            .exclude(pk=request.user.pk)
+            .exists()
+        ):
+            return None
+
+        return updated_email
 
 
 class ActivationView(TemplateView):
     redirect_field_name = "next"
 
     def get(self, request, *args, **kwargs):
-        user = self.get_user(kwargs.get("uidb64"))
+        user = ActivationTokenGenerator().resolve(
+            kwargs.get("uidb64"), kwargs.get("token")
+        )
 
-        if self.valid(user, kwargs.get("token")):
+        if user:
             # Token valid — show confirmation page before consuming it.
             # Prevents link-preview bots from activating the account on GET.
+            next_url = request.GET.get(self.redirect_field_name, "")
+            # Set password links, see set_password_view, are for users that
+            # already have an account.
+            is_set_password = next_url == reverse("users:activate_password")
             return render(
                 request,
                 "users/activation/confirm.html",
                 {
-                    "is_activation": True,
-                    "next": request.GET.get(self.redirect_field_name, ""),
+                    "is_activation": not is_set_password,
+                    "is_set_password": is_set_password,
+                    "next": next_url,
                 },
             )
 
         return render(request, "users/activation/invalid.html")
 
     def post(self, request, *args, **kwargs):
-        user = self.get_user(kwargs.get("uidb64"))
+        user = ActivationTokenGenerator().resolve(
+            kwargs.get("uidb64"), kwargs.get("token")
+        )
 
-        if self.valid(user, kwargs.get("token")):
+        if user:
             user.backend = settings.CUSTOM_AUTH_BACKEND
             login(request, user)
 
@@ -355,27 +473,6 @@ class ActivationView(TemplateView):
 
         return render(request, "users/activation/invalid.html")
 
-    def valid(self, user, token):
-        """
-        Verify that the activation token is valid and within the
-        permitted activation time window.
-        """
-
-        token_generator = PasswordResetTokenGenerator()
-        return user is not None and token_generator.check_token(user, token)
-
-    def get_user(self, uidb64):
-        """
-        Given the verified uid, look up and return the
-        corresponding user account if it exists, or ``None`` if it
-        doesn't.
-        """
-        try:
-            user = User.objects.get(**{"pk": force_str(urlsafe_base64_decode(uidb64))})
-            return user
-        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
-            return None
-
 
 def create_password(request):
     """
@@ -385,6 +482,18 @@ def create_password(request):
 
     if request.user.is_anonymous:
         raise PermissionDenied()
+
+    # SetPasswordForm doesn't ask for the old password, so only users without
+    # one may use it. Everyone else changes theirs via the password change form.
+    if request.user.has_usable_password():
+        return redirect("users:password_change")
+    if request.user.social_auth.exists():
+        return redirect("users:account")
+
+    # An open session is not enough to set a password. Logging in elevates the
+    # session, so users coming from the emailed link go straight to the form.
+    if not request.is_elevated():
+        return redirect_to_elevate(request.get_full_path())
 
     if request.method == "POST":
         form = SetPasswordForm(request.user, request.POST)
@@ -406,6 +515,7 @@ def create_password(request):
         "users/change_password.html",
         {
             "form": form,
+            "is_set_password": True,
             "redirect_url": redirect_url,
         },
     )
@@ -422,6 +532,7 @@ def create_password(request):
 class PasswordResetView(DjPasswordResetView):
     redirect_field_name = "next"
     email_template_name = "users/password_reset/email.txt"
+    token_generator = PasswordResetLinkTokenGenerator()
     template_name = "users/password_reset/form.html"
     success_url = reverse_lazy("users:password_reset_done")
 
@@ -431,13 +542,11 @@ class PasswordResetView(DjPasswordResetView):
         return ctx
 
     def get_extra_email_context(self):
-        return {
-            "timeout_minutes": settings.PASSWORD_RESET_TIMEOUT // 60,
-            "redirect_url": get_redirect_url(self.request, self.redirect_field_name),
-            "site": Site.find_for_request(self.request),
-            "ORG_SHORT_NAME": settings.ORG_SHORT_NAME,
-            "ORG_LONG_NAME": settings.ORG_LONG_NAME,
-        }
+        return get_email_context(
+            site=Site.find_for_request(self.request),
+            timeout=humanize_timeout(self.token_generator.TIMEOUT),
+            redirect_url=get_redirect_url(self.request, self.redirect_field_name),
+        )
 
     def form_valid(self, form):
         """
@@ -557,6 +666,7 @@ class PasswordResetConfirmView(DjPasswordResetConfirmView):
     post_reset_login = True
     post_reset_login_backend = settings.CUSTOM_AUTH_BACKEND
     success_url = reverse_lazy("users:account")
+    token_generator = PasswordResetLinkTokenGenerator()
 
     def get_success_url(self) -> str:
         if next_path := get_redirect_url(self.request, self.redirect_field_name):
@@ -604,6 +714,9 @@ class PasswordResetConfirmView(DjPasswordResetConfirmView):
                         redirect_url = f"{redirect_url}?next={next_path}"
 
                     return HttpResponseRedirect(redirect_url)
+
+        # Display the "Password reset unsuccessful" page.
+        return self.render_to_response(self.get_context_data())
 
 
 @method_decorator(
@@ -676,12 +789,7 @@ class PasswordlessLoginView(LoginView):
     """
 
     def get(self, request, uidb64, token, *args, **kwargs):
-        try:
-            user = User.objects.get(pk=force_str(urlsafe_base64_decode(uidb64)))
-        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
-            user = None
-
-        if user and self.check_token(user, token):
+        if PasswordlessLoginTokenGenerator().resolve(uidb64, token):
             # Token is valid — show a confirmation page that requires a POST to
             # complete login. This prevents link-preview bots from consuming
             # the token before the user clicks it.
@@ -709,12 +817,8 @@ class PasswordlessLoginView(LoginView):
             return super().post(request, *args, **kwargs)
 
         # Initial confirmation POST — validate token and log the user in.
-        try:
-            user = User.objects.get(pk=force_str(urlsafe_base64_decode(uidb64)))
-        except (TypeError, ValueError, OverflowError, User.DoesNotExist):
-            user = None
-
-        if user and self.check_token(user, token):
+        user = PasswordlessLoginTokenGenerator().resolve(uidb64, token)
+        if user:
             user.backend = settings.CUSTOM_AUTH_BACKEND
 
             if request.POST.get("remember_me"):
@@ -736,10 +840,6 @@ class PasswordlessLoginView(LoginView):
 
         return render(request, "users/activation/invalid.html")
 
-    def check_token(self, user, token):
-        token_generator = PasswordlessLoginTokenGenerator()
-        return token_generator.check_token(user, token)
-
 
 class PasswordlessSignupView(TemplateView):
     """This view is used to capture the passwordless signup token and create the account.
@@ -755,11 +855,9 @@ class PasswordlessSignupView(TemplateView):
     redirect_field_name = "next"
 
     def get(self, request, *args, **kwargs):
-        pending_signup = self.get_pending_signup(kwargs.get("uidb64"))
-        token = kwargs.get("token")
-        token_generator = PasswordlessSignupTokenGenerator()
-
-        if pending_signup and token_generator.check_token(pending_signup, token):
+        if PasswordlessSignupTokenGenerator().resolve(
+            kwargs.get("uidb64"), kwargs.get("token")
+        ):
             return render(
                 request,
                 "users/activation/confirm.html",
@@ -773,11 +871,11 @@ class PasswordlessSignupView(TemplateView):
         return render(request, "users/activation/invalid.html")
 
     def post(self, request, *args, **kwargs):
-        pending_signup = self.get_pending_signup(kwargs.get("uidb64"))
-        token = kwargs.get("token")
-        token_generator = PasswordlessSignupTokenGenerator()
+        pending_signup = PasswordlessSignupTokenGenerator().resolve(
+            kwargs.get("uidb64"), kwargs.get("token")
+        )
 
-        if pending_signup and token_generator.check_token(pending_signup, token):
+        if pending_signup:
             user = User.objects.create(email=pending_signup.email, is_active=True)
             user.set_unusable_password()
             user.save()
@@ -803,18 +901,6 @@ class PasswordlessSignupView(TemplateView):
 
         return render(request, "users/activation/invalid.html")
 
-    def get_pending_signup(self, uidb64):
-        """
-        Given the verified uid, look up and return the corresponding user
-        account if it exists, or `None` if it doesn't.
-        """
-        try:
-            return PendingSignup.objects.get(
-                **{"pk": force_str(urlsafe_base64_decode(uidb64))}
-            )
-        except (TypeError, ValueError, OverflowError, PendingSignup.DoesNotExist):
-            return None
-
 
 @login_required
 def send_confirm_access_email_view(request):
@@ -827,7 +913,7 @@ def send_confirm_access_email_view(request):
         "username": request.user.email,
         "site": Site.find_for_request(request),
         "user": request.user,
-        "timeout_minutes": settings.PASSWORDLESS_LOGIN_TIMEOUT // 60,
+        "timeout": humanize_timeout(settings.PASSWORDLESS_LOGIN_TIMEOUT),
     }
     subject = _("Confirmation code for {ORG_LONG_NAME}: {token}").format(
         ORG_LONG_NAME=settings.ORG_LONG_NAME, token=token_obj.token
@@ -876,21 +962,36 @@ def elevate_check_code_view(request):
 
 
 @login_required
+@require_POST
+@ratelimit(key="user", rate=settings.DEFAULT_RATE_LIMIT, method="POST")
 def set_password_view(request):
-    """Sends email with link to set password to user that doesn't have usable password.
+    """Email a link that leads to the set password form.
 
-    This will the case when the user signed up using passwordless signup or using oauth.
+    For users without a usable password: passwordless signups, users created
+    in the Wagtail admin and applicants whose account was created when they
+    submitted an application.
     """
-    site = Site.find_for_request(request)
+    if not can_set_password(request.user):
+        return HttpResponse(status=400)
 
-    if not request.user.has_usable_password():
-        send_activation_email(
-            user=request.user,
-            site=site,
-            email_template="users/emails/set_password.txt",
-            email_subject_template="users/emails/set_password_subject.txt",
-        )
-        return HttpResponse(_("✓ Check your email for password set link."))
+    send_activation_email(
+        user=request.user,
+        site=Site.find_for_request(request),
+        email_template="users/emails/set_password.txt",
+        email_subject_template="users/emails/set_password_subject.txt",
+        redirect_url=reverse("users:activate_password"),
+    )
+    return HttpResponse(_("✓ Check your email for password set link."))
+
+
+@login_required
+@require_POST
+def logout_other_sessions_view(request):
+    """Log out all sessions of the user except the current one."""
+    for session in list(get_other_sessions(request)):
+        session.delete()
+    messages.success(request, _("You have been logged out of all other sessions."))
+    return redirect("users:account")
 
 
 @require_POST
@@ -900,31 +1001,3 @@ def set_timezone_view(request: HttpRequest) -> HttpResponse:
     if get_zoneinfo(tz_name):
         request.session["user_timezone"] = tz_name
     return HttpResponse(status=204)
-
-
-@never_cache
-@csrf_exempt
-@psa(f"{settings.SOCIAL_AUTH_URL_NAMESPACE}:complete")
-def oauth_complete(
-    request: HttpRequest, backend: str, *args, **kwargs
-) -> HttpResponseRedirect:
-    """View utilized after an OAuth login is successful.
-
-    This is utilized to extend the OAuth session age to the `SESSION_COOKIE_AGE_LONG`.
-
-    Args:
-        request:
-            The request with a custom `backend` attribute that is populated by the `social_django.utils.psa` decorator
-        backend:
-            String containing the backend being utilized
-
-    Returns:
-        A `HttpResponseRedirect` to bring the user to a landing page or the `next` URL.
-    """
-    redirect = complete(request, backend, *args, **kwargs)
-
-    request.backend.strategy.request.session.set_expiry(
-        settings.SESSION_COOKIE_AGE_LONG
-    )
-
-    return redirect

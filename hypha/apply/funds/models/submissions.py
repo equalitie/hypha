@@ -8,13 +8,19 @@ from django.contrib.auth import get_user_model
 from django.contrib.auth.models import AbstractBaseUser, AnonymousUser, Group
 from django.contrib.contenttypes.fields import GenericRelation
 from django.contrib.postgres.indexes import GinIndex
-from django.contrib.postgres.search import SearchVector, SearchVectorField
+from django.contrib.postgres.search import (
+    SearchQuery,
+    SearchRank,
+    SearchVector,
+    SearchVectorField,
+)
 from django.core.exceptions import PermissionDenied
-from django.db import models
+from django.db import models, transaction
 from django.db.models import (
     Avg,
     Count,
     Exists,
+    F,
     FloatField,
     OuterRef,
     Q,
@@ -118,6 +124,12 @@ class ApplicationSubmissionQueryset(JSONOrderable):
     def active(self):
         return self.filter(status__in=active_statuses, is_archive=False)
 
+    def search(self, term):
+        query = SearchQuery(term, search_type="websearch")
+        return self.filter(search_document=query).annotate(
+            rank=SearchRank(F("search_document"), query)
+        )
+
     def inactive(self):
         return self.exclude(Q(status__in=active_statuses) | Q(is_archive=True))
 
@@ -156,7 +168,8 @@ class ApplicationSubmissionQueryset(JSONOrderable):
     def for_reviewer_settings(self, user, reviewer_settings):
         qs = self
         if reviewer_settings.submission == "reviewed":
-            qs = qs.reviewed_by(user)
+            # Draft reviews also give access, so reviewers can finish them.
+            qs = qs.filter(reviews__author__reviewer=user)
         if reviewer_settings.state == "ext_state_or_higher":
             qs = qs.filter(status__in=ext_or_higher_statuses)
         if reviewer_settings.state == "ext_state_only":
@@ -170,7 +183,7 @@ class ApplicationSubmissionQueryset(JSONOrderable):
         return qs.distinct()
 
     def reviewed_by(self, user):
-        return self.filter(reviews__author__reviewer=user)
+        return self.filter(reviews__author__reviewer=user, reviews__is_draft=False)
 
     def flagged_by(self, user):
         return self.filter(
@@ -240,12 +253,16 @@ class ApplicationSubmissionQueryset(JSONOrderable):
         roles_for_review = self.model.assigned.field.model.objects.with_roles().filter(
             submission=OuterRef("id"), reviewer=user
         )
+        projects = self.model.projects.field.model.objects.filter(
+            submission=OuterRef("id")
+        )
 
         qs = annotate_review_recommendation_and_count(self.with_latest_update())
         qs = annotate_comments_count(qs, user)
         return (
             qs.annotate(
                 role_icon=Subquery(roles_for_review[:1].values("role__icon")),
+                has_project=Exists(projects),
             )
             .select_related(
                 "page",
@@ -258,12 +275,10 @@ class ApplicationSubmissionQueryset(JSONOrderable):
             )
             .prefetch_related("screening_statuses")
             .defer(
-                "search_data",
                 "search_document",
                 # Only used to check if a previous stage exists, skip the large fields.
                 "previous__form_data",
                 "previous__form_fields",
-                "previous__search_data",
                 "previous__search_document",
             )
         )
@@ -504,7 +519,6 @@ class ApplicationSubmission(
     user = models.ForeignKey(
         settings.AUTH_USER_MODEL, on_delete=models.CASCADE, null=True
     )
-    search_data = models.TextField()
     search_document = SearchVectorField(null=True)
 
     # Workflow inherited from WorkflowHelpers
@@ -552,6 +566,11 @@ class ApplicationSubmission(
     class Meta:
         indexes = [
             GinIndex(fields=["search_document"]),
+            GinIndex(
+                fields=["form_data"],
+                name="funds_appsub_form_data_gin",
+                opclasses=["jsonb_path_ops"],
+            ),
         ]
         verbose_name = _("application submission")
         verbose_name_plural = _("application submissions")
@@ -666,7 +685,7 @@ class ApplicationSubmission(
     @property
     def application_id_nc(self):
         """
-        Only used in e-mail and other notifications where a cached_property gives a None value.
+        Only used in search, e-mail and other notifications where a cached_property gives a None value.
         """
         return self.public_id or self.id
 
@@ -775,7 +794,6 @@ class ApplicationSubmission(
                     revision.is_draft = False
                     revision.save()
                 self.live_revision = revision
-                self.search_data = " ".join(list(self.prepare_search_values()))
                 self.search_document = self.prepare_search_vector()
 
             self.draft_revision = revision
@@ -791,12 +809,11 @@ class ApplicationSubmission(
                 revision.is_draft = False
                 revision.save()
                 self.live_revision = revision
-                self.search_data = " ".join(list(self.prepare_search_values()))
                 self.search_document = self.prepare_search_vector()
                 self.save(skip_custom=True)
 
                 return revision
-            return True
+            return None
 
     def clean_submission(self):
         self.process_form_data()
@@ -840,21 +857,23 @@ class ApplicationSubmission(
 
             # We need the submission id to correctly save the files
             files = self.extract_files()
+        elif not self.public_id:
+            self.public_id = f"{self.get_from_parent('submission_id_prefix')}{self.id}"
 
         self.clean_submission()
 
-        # add a denormed version of the answer for searching
-        # @TODO: remove 'search_data' in favour of 'search_document' for FTS
-        self.search_data = " ".join(self.prepare_search_values())
-        self.search_document = self.prepare_search_vector()
+        if not creating:
+            # add a denormed version of the answer for searching
+            self.search_document = self.prepare_search_vector()
+            return super().save(*args, **kwargs)
 
-        super().save(*args, **kwargs)
-
-        if self.id and not self.public_id:
-            self.public_id = f"{self.get_from_parent('submission_id_prefix')}{self.id}"
-
+        # New submissions get their public_id and search index from the save at
+        # the end, once they have an id. Run it all in one transaction so a
+        # failure can't leave a half created, unsearchable submission behind.
         # TODO: This functionality should be extracted and moved to a separate function, too hidden here
-        if creating:
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+
             AssignedReviewers = apps.get_model("funds", "AssignedReviewers")
             ApplicationRevision = apps.get_model("funds", "ApplicationRevision")
 
@@ -956,19 +975,10 @@ class ApplicationSubmission(
                     contents.append(value)
         return contents
 
-    def prepare_search_values(self):
-        values = self.get_searchable_contents()
-
-        # Add named fields into the search index
-        for field in ["full_name", "email", "title", "public_id"]:
-            if value := getattr(self, field):
-                values.append(value)
-        return values
-
     def index_components(self):
         return {
-            "A": " ".join([f"id:{self.application_id}", self.title]),
-            "C": " ".join([self.full_name, self.email]),
+            "A": " ".join(filter(None, [f"id:{self.application_id_nc}", self.title])),
+            "C": " ".join(filter(None, [self.full_name, self.email])),
             "B": " ".join(self.get_searchable_contents()),
         }
 
@@ -1041,14 +1051,22 @@ class ApplicationSubmission(
     def _get_REQUIRED_value(self, name):
         return self.data(name)
 
+    # The screening status helpers use .all() so a prefetch of
+    # screening_statuses (see for_table) is used instead of a query per call.
     def get_current_screening_status(self):
-        return self.screening_statuses.first()
+        return min(
+            self.screening_statuses.all(), key=operator.attrgetter("pk"), default=None
+        )
 
     def get_yes_screening_status(self):
-        return self.screening_statuses.filter(yes=True).exists()
+        return any(status.yes for status in self.screening_statuses.all())
 
     def get_no_screening_status(self):
-        return self.screening_statuses.filter(yes=False).first()
+        return min(
+            (status for status in self.screening_statuses.all() if not status.yes),
+            key=operator.attrgetter("pk"),
+            default=None,
+        )
 
     @status_field.on_success()
     def log_status_update(self, descriptor, source, target, **kwargs):
@@ -1122,7 +1140,7 @@ class AnonymizedSubmission(models.Model):
         default=INITIAL_STATE,
     )
 
-    selected_category_options = models.ManyToManyField(Option)  # type: ignore[var-annotated]
+    selected_category_options = models.ManyToManyField(Option)
 
     page = models.ForeignKey("wagtailcore.Page", on_delete=models.PROTECT)
     round = models.ForeignKey(

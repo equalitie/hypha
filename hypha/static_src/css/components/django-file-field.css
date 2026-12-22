@@ -1,0 +1,28 @@
+.dff-uploader {
+  width: clamp(3rem, 20rem, 100%);
+
+  .dff-files {
+    @apply m-0! shadow-inner outline-dashed! rounded-field;
+    outline-width: var(--border) !important;
+
+    .dff-filesize {
+      @apply text-fg-muted text-sm;
+    }
+
+    .dff-filename {
+      @apply me-2;
+    }
+
+    &.dff-dropping {
+      @apply ring-2! ring-offset-4;
+    }
+
+    span {
+      margin-left: 0 !important;
+    }
+
+    .dff-delete {
+      @apply text-error! font-medium before:content-['•'] before:mr-2;
+    }
+  }
+}

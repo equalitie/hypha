@@ -1,5 +1,6 @@
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import wagtail.blocks
 from bs4 import BeautifulSoup
@@ -10,7 +11,9 @@ from django.test import RequestFactory, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 
-from hypha.apply.activity.models import TEAM, Activity
+from hypha.apply.activity.models import TEAM, Activity, Event
+from hypha.apply.activity.options import MESSAGES
+from hypha.apply.activity.tests.factories import ActivityFactory
 from hypha.apply.determinations.tests.factories import DeterminationFactory
 from hypha.apply.funds.tests.factories import (
     ApplicationRevisionFactory,
@@ -26,7 +29,7 @@ from hypha.apply.funds.tests.factories import (
     SealedSubmissionFactory,
 )
 from hypha.apply.funds.views.submission_detail import SubmissionDetailView
-from hypha.apply.funds.workflows import INITIAL_STATE
+from hypha.apply.funds.workflows import DRAFT_STATE, INITIAL_STATE
 from hypha.apply.projects.models import Project
 from hypha.apply.projects.models.project import CONTRACTING
 from hypha.apply.projects.tests.factories import ProjectFactory
@@ -40,6 +43,7 @@ from hypha.apply.users.tests.factories import (
 )
 from hypha.apply.utils.testing import make_request
 from hypha.apply.utils.testing.tests import BaseViewTestCase
+from hypha.core.templatehook import hook
 from hypha.home.factories import ApplySiteFactory
 
 from ..models import (
@@ -126,6 +130,29 @@ class TestStaffSubmissionView(BaseSubmissionViewTestCase):
         submission = LabSubmissionFactory()
         response = self.get_page(submission)
         self.assertContains(response, submission.title)
+
+    def test_plugin_template_hooks(self):
+        """Template hook points used by plugins, e.g. hypha_translate in hypha-plugins."""
+        callbacks = {
+            "submission_admin_actions": lambda context: (
+                f"admin-actions-hook-{context['object'].pk}"
+            ),
+            "submission_answers_before": lambda context: (
+                f"answers-before-hook-{context['object'].pk}"
+            ),
+        }
+        for name, callback in callbacks.items():
+            hook.register(name, callback)
+            self.addCleanup(hook.unregister, name, callback)
+
+        content = self.get_page(self.submission).content.decode()
+
+        self.assertIn(f"admin-actions-hook-{self.submission.pk}", content)
+        # Plugins replace the answers in #rendered-answers, e.g. with a translation.
+        self.assertLess(
+            content.index(f"answers-before-hook-{self.submission.pk}"),
+            content.index('id="rendered-answers"'),
+        )
 
     def test_can_progress_phase(self):
         next_status = "internal_review"
@@ -711,40 +738,6 @@ class TestStaffSubmissionView(BaseSubmissionViewTestCase):
         response = SubmissionDetailView.as_view()(request, pk=submission.pk)
         self.assertEqual(response.status_code, 200)
 
-    @override_settings(APPLICATION_TRANSLATIONS_ENABLED=True)
-    def test_staff_can_see_translate_primary_action(self):
-        def assert_view_translate_displayed(submission):
-            response = self.get_page(submission)
-            buttons = (
-                BeautifulSoup(response.content, "html5lib")
-                .find("section", attrs={"data-testid": "sidebar-primary-actions"})
-                .find_all("button")
-            )
-
-            self.assertEqual(
-                len([button.text for button in buttons if "Translate" in button.text]),
-                1,
-            )
-
-        assert_view_translate_displayed(self.submission)
-
-    @override_settings(APPLICATION_TRANSLATIONS_ENABLED=False)
-    def test_staff_cant_see_translate_primary_action(self):
-        def assert_view_translate_displayed(submission):
-            response = self.get_page(submission)
-            buttons = (
-                BeautifulSoup(response.content, "html5lib")
-                .find("section", attrs={"data-testid": "sidebar-primary-actions"})
-                .find_all("button")
-            )
-
-            self.assertEqual(
-                len([button.text for button in buttons if "Translate" in button.text]),
-                0,
-            )
-
-        assert_view_translate_displayed(self.submission)
-
 
 class TestAuthorUpdateView(BaseSubmissionViewTestCase):
     user_factory = StaffFactory
@@ -903,6 +896,32 @@ class TestReviewersUpdateView(BaseSubmissionViewTestCase):
 
         self.assertCountEqual(submission.reviewers.all(), [reviewer, self.reviewers[1]])
 
+    @patch("hypha.apply.funds.views.submission_edit.messenger")
+    def test_unchanged_role_reviewer_not_reported_as_updated(self, messenger):
+        submission = ApplicationSubmissionFactory(lead=self.user)
+        AssignedWithRoleReviewersFactory(
+            role=self.roles[0], submission=submission, reviewer=self.staff[0]
+        )
+
+        self.post_form(submission, reviewer_roles=[self.staff[0]])
+
+        self.assertCountEqual(messenger.call_args.kwargs["added"], [])
+        self.assertCountEqual(messenger.call_args.kwargs["removed"], [])
+
+    @patch("hypha.apply.funds.views.submission_edit.messenger")
+    def test_changed_role_reviewer_reported_as_updated(self, messenger):
+        submission = ApplicationSubmissionFactory(lead=self.user)
+        AssignedWithRoleReviewersFactory(
+            role=self.roles[0], submission=submission, reviewer=self.staff[0]
+        )
+
+        self.post_form(submission, reviewer_roles=[self.staff[1]])
+
+        added = messenger.call_args.kwargs["added"]
+        removed = messenger.call_args.kwargs["removed"]
+        self.assertEqual([a.reviewer for a in added], [self.staff[1]])
+        self.assertEqual([r.reviewer for r in removed], [self.staff[0]])
+
 
 class TestReviewerSubmissionView(BaseSubmissionViewTestCase):
     user_factory = ReviewerFactory
@@ -978,6 +997,18 @@ class TestReviewerSubmissionView(BaseSubmissionViewTestCase):
         # "Complete draft review" should be displayed
         ReviewFactory(submission=submission, author__reviewer=self.user, is_draft=True)
         assert_create_review_displayed(submission, "Complete draft review")
+
+    def test_cant_see_draft_answers_partial(self):
+        self.reviewer_settings.use_settings = False
+        self.reviewer_settings.save()
+        submission = ApplicationSubmissionFactory(
+            status=DRAFT_STATE, user=self.applicant
+        )
+        response = self.client.get(
+            reverse("apply:submissions:partial-answers", kwargs={"pk": submission.pk}),
+            secure=True,
+        )
+        self.assertEqual(response.status_code, 403)
 
     def test_cant_see_create_review_primary_action(self):
         def assert_create_review_not_displayed(submission, button_text):
@@ -1559,6 +1590,72 @@ class TestRevisionsView(BaseSubmissionViewTestCase):
         self.assertEqual(submission.title, newer_title)
 
 
+class TestSubmitEditNotifications(BaseSubmissionViewTestCase):
+    """Submitting an edit sends one notification, not one per thing that happened."""
+
+    user_factory = ApplicantFactory
+
+    def submit_edit(self, submission, data):
+        """Submit the edit form and return the types of the messages it triggered."""
+        existing = list(Event.objects.values_list("pk", flat=True))
+        self.post_page(submission, {"submit": True, **data}, "edit")
+        return list(
+            Event.objects.exclude(pk__in=existing)
+            .order_by("pk")
+            .values_list("type", flat=True)
+        )
+
+    def test_changed_submission_only_sends_edit(self):
+        submission = ApplicationSubmissionFactory(user=self.user, status="more_info")
+
+        data = prepare_form_data(submission, title="New title")
+        sent = self.submit_edit(submission, data)
+
+        self.assertEqual(self.refresh(submission).status, INITIAL_STATE)
+        self.assertEqual(sent, [MESSAGES.APPLICANT_EDIT])
+
+    def test_unchanged_submission_only_sends_transition(self):
+        submission = ApplicationSubmissionFactory(user=self.user, status="more_info")
+        data = prepare_form_data(submission)
+        for field_id in submission.file_field_ids:
+            # Uploading a file is a change, leave the existing ones in place.
+            data.pop(field_id, None)
+        # Store the data as the form cleans it, so the next submit is identical.
+        self.post_page(submission, {"submit": True, **data}, "edit")
+        ApplicationSubmission.objects.filter(pk=submission.pk).update(
+            status="more_info"
+        )
+        submission = self.refresh(submission)
+        before = submission.form_data
+        revisions = submission.revisions.count()
+
+        sent = self.submit_edit(submission, data)
+
+        submission = self.refresh(submission)
+        self.assertEqual(submission.form_data, before)
+        self.assertEqual(submission.revisions.count(), revisions)
+        self.assertEqual(submission.status, INITIAL_STATE)
+        self.assertEqual(sent, [MESSAGES.TRANSITION])
+
+    def test_proposal_only_sends_proposal_submitted(self):
+        submission = InvitedToProposalFactory(user=self.user, draft=True)
+
+        data = prepare_form_data(submission, title="New title")
+        sent = self.submit_edit(submission, data)
+
+        self.assertEqual(self.refresh(submission).status, "proposal_discussion")
+        self.assertEqual(sent, [MESSAGES.PROPOSAL_SUBMITTED])
+
+    def test_draft_only_sends_new_submission(self):
+        submission = ApplicationSubmissionFactory(user=self.user, status=DRAFT_STATE)
+
+        data = prepare_form_data(submission, title="New title")
+        sent = self.submit_edit(submission, data)
+
+        self.assertEqual(self.refresh(submission).status, INITIAL_STATE)
+        self.assertEqual(sent, [MESSAGES.NEW_SUBMISSION])
+
+
 class TestRevisionCompare(BaseSubmissionViewTestCase):
     base_view_name = "revisions:compare"
     user_factory = StaffFactory
@@ -1839,11 +1936,6 @@ class BaseProjectDeleteTestCase(BaseViewTestCase):
 class TestStaffReminderDeleteView(BaseProjectDeleteTestCase):
     user_factory = StaffFactory
 
-    def test_has_access(self):
-        reminder = ReminderFactory()
-        response = self.get_page(reminder)
-        self.assertEqual(response.status_code, 200)
-
     def test_confirm_message(self):
         reminder = ReminderFactory()
         response = self.get_page(reminder)
@@ -1888,6 +1980,89 @@ class TestReviewerLeaderboard(TestCase):
             "/apply/submissions/reviews/", follow=True, secure=True
         )
         self.assertEqual(response.status_code, 200)
+
+
+class TestSubmissionsAll(TestCase):
+    def test_relevance_sort_with_filter_only_query(self):
+        staff = StaffFactory()
+        ApplicationSubmissionFactory(lead=staff)
+        self.client.force_login(staff)
+        response = self.client.get(
+            reverse("funds:submissions:list"),
+            {"query": "lead:@me", "sort": "relevance-desc"},
+            secure=True,
+        )
+        self.assertEqual(response.status_code, 200)
+
+
+class TestSubmissionsAllDateSearch(TestCase):
+    months = ["2022-12", "2023-01", "2023-06", "2024-01", "2024-02"]
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.staff = StaffFactory()
+        cls.submissions = {}
+        for month in cls.months:
+            date = timezone.make_aware(datetime.strptime(month, "%Y-%m"))
+            submission = ApplicationSubmissionFactory()
+            # Set directly in the database, submit_time is set on creation.
+            ApplicationSubmission.objects.filter(pk=submission.pk).update(
+                submit_time=date + timedelta(days=14)
+            )
+            submission.activities.all().delete()
+            # Only the latest activity counts as the last update.
+            ActivityFactory(source=submission, timestamp=date - timedelta(days=900))
+            ActivityFactory(source=submission, timestamp=date + timedelta(days=14))
+            cls.submissions[submission.pk] = month
+
+    def search(self, query):
+        self.client.force_login(self.staff)
+        response = self.client.get(
+            reverse("funds:submissions:list"), {"query": query}, secure=True
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.context
+
+    def test_finds_submissions(self):
+        cases = {
+            "2023-06-15": ["2023-06"],
+            ">2023-06-15": ["2024-01", "2024-02"],
+            "2023-06": ["2023-06"],
+            ">2023-01": ["2023-06", "2024-01", "2024-02"],
+            ">=2023-01": ["2023-01", "2023-06", "2024-01", "2024-02"],
+            "<2023-06": ["2022-12", "2023-01"],
+            "<=2023-06": ["2022-12", "2023-01", "2023-06"],
+            "2023": ["2023-01", "2023-06"],
+            ">2023": ["2024-01", "2024-02"],
+            "<=2023": ["2022-12", "2023-01", "2023-06"],
+            "hello": [],
+            "2023-13": [],
+            "0000": [],
+        }
+        for name in ("submitted", "updated"):
+            for value, expected in cases.items():
+                with self.subTest(query=f"{name}:{value}"):
+                    context = self.search(f"{name}:{value}")
+                    found = [self.submissions[pk] for pk in context["submission_ids"]]
+                    self.assertEqual(sorted(found), expected)
+                    self.assertEqual(
+                        [status["count"] for status in context["status_counts"]],
+                        [len(expected)] if expected else [],
+                    )
+
+    def test_date_picker_value(self):
+        cases = {
+            "{0}:>=2023-01-05 {0}:<=2023-06-20": "2023-01-05/2023-06-20",
+            "{0}:>=2023-01-05 {0}:<=2023": "",
+            "{0}:2023-01": "",
+            "{0}:2023": "",
+            "{0}:hello": "",
+        }
+        for name in ("submitted", "updated"):
+            for query, expected in cases.items():
+                with self.subTest(query=query.format(name)):
+                    context = self.search(query.format(name))
+                    self.assertEqual(context[f"selected_{name}_date"], expected)
 
 
 class TestUpdateReviewersMixin(BaseSubmissionViewTestCase):

@@ -115,7 +115,7 @@ class BaseSubmissionEditView(UpdateView):
         )
         return super().dispatch(request, *args, **kwargs)
 
-    def buttons(  # type: ignore[return]
+    def buttons(
         self,
     ) -> Generator[Tuple[str, str, str], Tuple[str, str, str], Tuple[str, str, str]]:
         """The buttons to be presented to the in the EditView
@@ -213,15 +213,16 @@ class BaseSubmissionEditView(UpdateView):
 
         if "submit" in self.request.POST:
             if transition := self.get_on_submit_transition(self.request.user):
+                # Skip the transition notification if one was already sent above.
                 notify = (
                     not (revision or submitting_proposal)
-                    or self.object.status == DRAFT_STATE,
+                    or self.object.status == DRAFT_STATE
                 )
                 self.object.perform_transition(
                     transition.target,
                     self.request.user,
                     request=self.request,
-                    notify=notify,  # Use the other notification
+                    notify=notify,
                 )
 
         # Required for django-file-form: delete temporary files for the new files
@@ -245,7 +246,6 @@ class BaseSubmissionEditView(UpdateView):
         initial = instance.raw_data
         for field_id in instance.file_field_ids:
             original_value = initial.get(field_id)
-            initial.pop(field_id + "-uploads", False)
             initial[field_id] = self.get_placeholder_file(original_value)
         kwargs["initial"] = initial
         return kwargs
@@ -305,7 +305,7 @@ class BaseSubmissionEditView(UpdateView):
 
 @method_decorator(staff_required, name="dispatch")
 class AdminSubmissionEditView(BaseSubmissionEditView):
-    def buttons(  # type: ignore[return]
+    def buttons(
         self,
     ) -> Generator[Tuple[str, str, str], Tuple[str, str, str], Tuple[str, str, str]]:
         """The buttons to be presented in the `AdminSubmissionEditView`
@@ -600,12 +600,25 @@ class UpdateReviewersView(View):
         form = UpdateReviewersForm(
             self.request.POST, user=self.request.user, instance=self.submission
         )
-        old_reviewers = {copy(reviewer) for reviewer in form.instance.assigned.all()}
+        # Compare on reviewer and role, not pk, as saving the form can recreate rows.
+        old_reviewers = {
+            (assigned.reviewer_id, assigned.role_id): assigned
+            for assigned in form.instance.assigned.all()
+        }
         if form.is_valid():
             form.save()
-            new_reviewers = set(form.instance.assigned.all())
-            added = new_reviewers - old_reviewers
-            removed = old_reviewers - new_reviewers
+            new_reviewers = {
+                (assigned.reviewer_id, assigned.role_id): assigned
+                for assigned in form.instance.assigned.all()
+            }
+            added = [
+                new_reviewers[key]
+                for key in new_reviewers.keys() - old_reviewers.keys()
+            ]
+            removed = [
+                old_reviewers[key]
+                for key in old_reviewers.keys() - new_reviewers.keys()
+            ]
             messenger(
                 MESSAGES.REVIEWERS_UPDATED,
                 request=self.request,
@@ -696,6 +709,7 @@ class UpdateAuthorView(View):
         )
 
 
+@method_decorator(staff_required, name="dispatch")
 class UpdateMetaTermsView(View):
     template = "funds/modals/update_meta_terms_form.html"
 

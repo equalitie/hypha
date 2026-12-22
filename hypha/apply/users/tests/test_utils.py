@@ -4,6 +4,7 @@ from django.test import RequestFactory, TestCase, override_settings
 from ..utils import (
     get_redirect_url,
     get_user_by_email,
+    humanize_timeout,
     is_user_already_registered,
     send_activation_email,
     send_confirmation_email,
@@ -13,7 +14,24 @@ from ..utils import (
 from .factories import StaffFactory, UserFactory
 
 
+class TestHumanizeTimeout(TestCase):
+    def test_minutes(self):
+        assert humanize_timeout(900) == "15 minutes"
+
+    def test_day(self):
+        assert humanize_timeout(86400) == "1 day"
+
+    def test_day_and_hour(self):
+        assert humanize_timeout(90000) == "1 day, 1 hour"
+
+
 class TestActivationEmail(TestCase):
+    @override_settings(PASSWORD_ACTIVATION_TIMEOUT=86400)
+    def test_activation_email_shows_humanized_timeout(self):
+        send_activation_email(UserFactory())
+        email_body = mail.outbox[0].body
+        assert "remain active for 1 day," in email_body
+
     def test_activation_email_includes_link(self):
         send_activation_email(UserFactory())
         assert len(mail.outbox) == 1
@@ -25,6 +43,25 @@ class TestActivationEmail(TestCase):
         email_body = mail.outbox[0].body
         assert "log in at: https://primary-test-host.org/auth/" in email_body
         assert "no password needed" in email_body
+
+    def test_activation_email_is_not_html_escaped(self):
+        send_activation_email(
+            UserFactory(full_name="Anna O'Brien"), redirect_url="/apply/?a=1&b=2"
+        )
+        email_body = mail.outbox[0].body
+        assert "Dear Anna O'Brien," in email_body
+        assert "?next=/apply/?a=1&b=2" in email_body
+
+    def test_set_password_email_is_not_html_escaped(self):
+        send_activation_email(
+            UserFactory(full_name="Anna O'Brien"),
+            email_template="users/emails/set_password.txt",
+            email_subject_template="users/emails/set_password_subject.txt",
+            redirect_url="/apply/?a=1&b=2",
+        )
+        email_body = mail.outbox[0].body
+        assert "Dear Anna O'Brien," in email_body
+        assert "?next=/apply/?a=1&b=2" in email_body
 
 
 class TestGetUserByEmail(TestCase):
@@ -68,7 +105,6 @@ class TestSendConfirmationEmail(TestCase):
         user = UserFactory(email="old@example.com")
         send_confirmation_email(
             user,
-            token="fake-token",
             updated_email="new@example.com",
         )
         self.assertEqual(len(mail.outbox), 1)
@@ -78,15 +114,9 @@ class TestSendConfirmationEmail(TestCase):
         user = UserFactory(email="old@example.com")
         send_confirmation_email(
             user,
-            token="fake-token",
             updated_email="new@example.com",
         )
         self.assertIn("new@example.com", mail.outbox[0].subject)
-
-    def test_sends_to_user_when_no_updated_email(self):
-        user = UserFactory(email="user@example.com")
-        send_confirmation_email(user, token="fake-token")
-        self.assertEqual(len(mail.outbox), 1)
 
 
 class TestGetRedirectUrl(TestCase):
@@ -147,15 +177,6 @@ class TestUpdateIsStaff(TestCase):
         user.is_staff = True
         user.save()
 
-        update_is_staff(None, user)
-        user.refresh_from_db()
-        self.assertFalse(user.is_staff)
-
-    def test_no_change_when_already_correct(self):
-        user = UserFactory()
-        user.is_staff = False
-        user.save()
-        # Should not raise, no change
         update_is_staff(None, user)
         user.refresh_from_db()
         self.assertFalse(user.is_staff)

@@ -8,9 +8,7 @@ from typing import Iterable
 from django.core.files.storage import default_storage
 from django.urls import reverse
 from django.utils import timezone
-from django.utils.encoding import force_bytes
 from django.utils.html import strip_tags
-from django.utils.http import urlsafe_base64_encode
 from django.utils.translation import gettext as _
 from django.utils.translation import gettext_lazy
 
@@ -131,6 +129,11 @@ def export_submissions_to_csv(
             field_value = question_field["answer"]
             if field_id == "address" and isinstance(field_value, dict):
                 field_value = "\n".join(f"{k}: {v}" for k, v in field_value.items())
+            elif isinstance(field_value, Iterable) and not isinstance(field_value, str):
+                # Checkboxes give a list and category questions a QuerySet. Their
+                # repr would be exported as is, or for a QuerySet stripped to an
+                # empty string, since `strip_tags()` takes "<QuerySet …>" for a tag.
+                field_value = ", ".join(str(value) for value in field_value)
             if field_name not in header_set:
                 header_set.add(field_name)
                 if field_id not in named:
@@ -143,7 +146,7 @@ def export_submissions_to_csv(
     writer = csv.DictWriter(csv_stream, fieldnames=header_row, restval="")
     writer.writeheader()
     for data in data_list:
-        writer.writerow(data)  # type: ignore[arg-type]
+        writer.writerow(data)
     return csv_stream.getvalue()
 
 
@@ -227,13 +230,10 @@ def get_export_polling_time(submission_count: int) -> int:
 
 
 def generate_invite_path(invite):
-    token = CoApplicantInviteTokenGenerator().make_token(invite)
-    uid = urlsafe_base64_encode(force_bytes(invite.pk))
-    login_path = reverse(
+    return reverse(
         "apply:submissions:accept_coapplicant_invite",
-        kwargs={"uidb64": uid, "token": token},
+        kwargs=CoApplicantInviteTokenGenerator().make_url_kwargs(invite),
     )
-    return login_path
 
 
 def delete_directory(directory_path):

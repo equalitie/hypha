@@ -1,19 +1,32 @@
 import string
 import zoneinfo
+from datetime import timedelta
 
 import nh3
 from django.conf import settings
-from django.contrib.auth import get_user_model
-from django.contrib.auth.tokens import PasswordResetTokenGenerator
+from django.contrib.auth import SESSION_KEY, get_user_model
+from django.contrib.sessions.models import Session
 from django.core.mail import send_mail
 from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils import formats, timezone
 from django.utils.crypto import get_random_string
-from django.utils.encoding import force_bytes
-from django.utils.http import url_has_allowed_host_and_scheme, urlsafe_base64_encode
+from django.utils.http import url_has_allowed_host_and_scheme
+from django.utils.timesince import timesince
 from django.utils.translation import gettext as _
 from django_ratelimit.core import _get_ip
+
+from .tokens import ActivationTokenGenerator, EmailChangeTokenGenerator
+
+
+def humanize_timeout(seconds):
+    """
+    Return a timeout in seconds as a translated duration, e.g. "15 minutes"
+    or "1 day", for telling users how long a one time link or code is valid.
+    Replace none breaking space chars for plain text e-mails.
+    """
+    now = timezone.now()
+    return timesince(now - timedelta(seconds=seconds), now).replace("\xa0", " ")
 
 
 def get_user_by_email(email):
@@ -64,6 +77,41 @@ def can_use_oauth_check(user):
     return False
 
 
+def get_email_context(user=None, site=None, **extra):
+    """
+    Build the template context shared by the account emails: organisation
+    details, plus the recipient's names and the site when given.
+    """
+    context = {
+        "ORG_EMAIL": settings.ORG_EMAIL,
+        "ORG_LONG_NAME": settings.ORG_LONG_NAME,
+        "ORG_SHORT_NAME": settings.ORG_SHORT_NAME,
+    }
+    if user:
+        context.update(
+            user=user, name=user.get_full_name(), username=user.get_username()
+        )
+    if site:
+        context.update(site=site)
+    context.update(extra)
+    return context
+
+
+def get_other_sessions(request):
+    """Yield the user's unexpired sessions, except the current one. Session data is encoded, so each one is decoded to check the user."""
+    sessions = Session.objects.filter(expire_date__gt=timezone.now()).exclude(
+        session_key=request.session.session_key
+    )
+    for session in sessions.iterator():
+        if session.get_decoded().get(SESSION_KEY) == str(request.user.pk):
+            yield session
+
+
+def single_line(subject):
+    """Force an email subject to a single line to avoid header-injection issues."""
+    return "".join(subject.splitlines())
+
+
 def send_activation_email(
     user,
     site=None,
@@ -72,78 +120,68 @@ def send_activation_email(
     redirect_url="",
 ):
     """
-    Send the activation email. The activation key is the username,
-    signed using TimestampSigner.
+    Send the activation email, with a link made by ActivationTokenGenerator.
     """
-    token_generator = PasswordResetTokenGenerator()
-    token = token_generator.make_token(user)
-
-    uid = urlsafe_base64_encode(force_bytes(user.pk))
-
-    activation_path = reverse("users:activate", kwargs={"uidb64": uid, "token": token})
+    token_generator = ActivationTokenGenerator()
+    activation_path = reverse(
+        "users:activate", kwargs=token_generator.make_url_kwargs(user)
+    )
     if redirect_url:
         activation_path = f"{activation_path}?next={redirect_url}"
 
-    timeout_minutes = settings.PASSWORD_ACTIVATION_TIMEOUT // 60
+    context = get_email_context(
+        user=user,
+        site=site,
+        activation_path=activation_path,
+        timeout=humanize_timeout(token_generator.TIMEOUT),
+    )
 
-    context = {
-        "user": user,
-        "name": user.get_full_name(),
-        "username": user.get_username(),
-        "activation_path": activation_path,
-        "timeout_minutes": timeout_minutes,
-        "ORG_LONG_NAME": settings.ORG_LONG_NAME,
-        "ORG_SHORT_NAME": settings.ORG_SHORT_NAME,
-    }
-
-    if site:
-        context.update(site=site)
-
-    subject = render_to_string(email_subject_template, context)
-    # Force subject to a single line to avoid header-injection issues.
-    subject = "".join(subject.splitlines())
+    subject = single_line(render_to_string(email_subject_template, context))
     message = render_to_string(email_template, context)
     user.email_user(subject, message, settings.DEFAULT_FROM_EMAIL)
 
 
-def send_confirmation_email(user, token, updated_email=None, site=None):
+def send_confirmation_email(user, updated_email, site=None):
     """
-    Send the confirmation email. The confirmation token is the update email,
-    signed using TimestampSigner.
+    Send the confirmation email to the new address, with a link made by
+    EmailChangeTokenGenerator. The link only works for this user while they
+    still hold their current email.
     """
-
-    uid = urlsafe_base64_encode(force_bytes(user.pk))
-
+    token_generator = EmailChangeTokenGenerator()
     activation_path = reverse(
-        "users:confirm_email", kwargs={"uidb64": uid, "token": token}
+        "users:confirm_email",
+        kwargs={"token": token_generator.make_token(user, updated_email)},
     )
 
-    timeout_minutes = settings.PASSWORD_RESET_TIMEOUT // 60
-
-    context = {
-        "user": user,
-        "name": user.get_full_name(),
-        "username": user.get_username(),
-        "unverified_email": updated_email,
-        "activation_path": activation_path,
-        "timeout_minutes": timeout_minutes,
-        "ORG_LONG_NAME": settings.ORG_LONG_NAME,
-        "ORG_SHORT_NAME": settings.ORG_SHORT_NAME,
-    }
-
-    if site:
-        context.update(site=site)
-
-    subject = _("Confirmation email for {unverified_email} at {ORG_LONG_NAME}").format(
-        **context
+    context = get_email_context(
+        user=user,
+        site=site,
+        unverified_email=updated_email,
+        activation_path=activation_path,
+        timeout=humanize_timeout(token_generator.TIMEOUT),
     )
-    # Force subject to a single line to avoid header-injection issues.
-    subject = "".join(subject.splitlines())
+
+    subject = single_line(
+        _("Confirmation email for {unverified_email} at {ORG_LONG_NAME}").format(
+            **context
+        )
+    )
     message = render_to_string("users/email_change/confirm_email.txt", context)
-    if updated_email:
-        send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [updated_email])
-    else:
-        user.email_user(subject, message, settings.DEFAULT_FROM_EMAIL)
+    send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [updated_email])
+
+
+def send_email_in_use_email(updated_email, site=None):
+    """
+    Notify an address that someone tried to change their account email to it,
+    when it already belongs to another account.
+    """
+    context = get_email_context(site=site, unverified_email=updated_email)
+
+    subject = single_line(
+        _("Email change request at {ORG_LONG_NAME}").format(**context)
+    )
+    message = render_to_string("users/email_change/email_in_use.txt", context)
+    send_mail(subject, message, settings.DEFAULT_FROM_EMAIL, [updated_email])
 
 
 def get_redirect_url(

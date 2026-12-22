@@ -5,7 +5,6 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import get_user_model
 from django.contrib.auth.decorators import login_required, user_passes_test
-from django.contrib.postgres.search import SearchQuery, SearchRank
 from django.core.exceptions import PermissionDenied
 from django.core.paginator import Paginator
 from django.db import models
@@ -98,7 +97,11 @@ def submissions_all(
         request.GET.getlist("screening_statuses", [])
     )
     selected_reviewers = filter_non_digits(request.GET.getlist("reviewers", []))
-    selected_meta_terms = filter_non_digits(request.GET.getlist("meta_terms", []))
+    # Tags are only for staff.
+    if request.user.is_apply_staff:
+        selected_meta_terms = filter_non_digits(request.GET.getlist("meta_terms", []))
+    else:
+        selected_meta_terms = []
     selected_category_options = filter_non_digits(
         request.GET.getlist("category_options", [])
     )
@@ -145,7 +148,9 @@ def submissions_all(
 
     if "updated" in search_filters:
         qs, selected_updated_date = apply_date_filter(
-            qs=qs, field="last_update", values=search_filters["updated"]
+            qs=qs.with_latest_update(),
+            field="last_update",
+            values=search_filters["updated"],
         )
 
     if "flagged" in search_filters:
@@ -176,10 +181,7 @@ def submissions_all(
             qs = qs.active().current()
 
     if search_term:
-        query = SearchQuery(search_term, search_type="websearch")
-        rank_annotation = SearchRank(models.F("search_document"), query)
-        qs = qs.filter(search_document=query)
-        qs = qs.annotate(rank=rank_annotation)
+        qs = qs.search(search_term)
 
     filter_extras = {
         "exclude": settings.SUBMISSIONS_TABLE_EXCLUDED_FIELDS,
@@ -219,6 +221,8 @@ def submissions_all(
     )
 
     filter_kwargs = {**request.GET, **filter_extras}
+    if not request.user.is_apply_staff:
+        filter_kwargs.pop("meta_terms", None)
     filters = SubmissionFilter(filter_kwargs, queryset=qs)
     is_filtered = any(
         [
@@ -256,7 +260,7 @@ def submissions_all(
     ]
 
     if selected_sort and selected_sort in sort_options_raw.keys():
-        if not search_query and selected_sort == "relevance-desc":
+        if not search_term and selected_sort == "relevance-desc":
             qs = qs.order_by("-submit_time")
         else:
             qs = qs.order_by(sort_options_raw[selected_sort][0])

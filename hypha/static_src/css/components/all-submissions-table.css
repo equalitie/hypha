@@ -1,0 +1,93 @@
+.all-submissions-table {
+  thead {
+    th {
+      &.reviews_stats {
+        color: var(--color-fg-muted);
+
+        div {
+          font-size: 0.75rem;
+        }
+      }
+
+      /* set column widths */
+      &.title {
+        @variant lg {
+          width: 130px;
+        }
+
+        @variant xl {
+          width: 260px;
+        }
+      }
+
+      &.comments {
+        @variant lg {
+          width: 110px;
+        }
+      }
+
+      &.organization_name {
+        @variant lg {
+          width: 110px;
+        }
+      }
+    }
+  }
+
+  tbody {
+    tr {
+      &[data-archived="True"] {
+        background-color: var(--color-base-200);
+      }
+    }
+
+    td {
+      /* project title */
+      &.title {
+        position: relative;
+        padding-block-start: 15px;
+        font-weight: var(--font-weight-bold);
+
+        @variant lg {
+          display: flex;
+          align-items: center;
+        }
+
+        @variant xl {
+          display: table-cell;
+        }
+      }
+
+      /* comments */
+      &.comments {
+        display: table-cell;
+        font-size: 13px;
+        text-align: center;
+        vertical-align: middle;
+        background: url("./../images/quote-outline.svg") transparent no-repeat
+          center center;
+        background-size: 24px;
+      }
+
+      &.reviews_stats {
+        display: none;
+
+        @variant lg {
+          display: table-cell;
+        }
+      }
+
+      &.fund,
+      &.round,
+      &.screening_status {
+        hyphens: auto;
+      }
+
+      &.organization_name {
+        @variant lg {
+          padding-inline-start: 15px;
+        }
+      }
+    }
+  }
+}

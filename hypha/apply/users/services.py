@@ -5,8 +5,6 @@ from django.contrib.auth import get_user_model
 from django.http import HttpRequest
 from django.urls import reverse
 from django.utils.crypto import get_random_string
-from django.utils.encoding import force_bytes
-from django.utils.http import urlsafe_base64_encode
 from django.utils.translation import gettext as _
 from wagtail.models import Site
 
@@ -14,7 +12,12 @@ from hypha.core.mail import MarkdownMail
 
 from .models import PendingSignup
 from .tokens import PasswordlessLoginTokenGenerator, PasswordlessSignupTokenGenerator
-from .utils import get_redirect_url, get_user_by_email, local_event_time
+from .utils import (
+    get_redirect_url,
+    get_user_by_email,
+    humanize_timeout,
+    local_event_time,
+)
 
 User = get_user_model()
 
@@ -83,16 +86,15 @@ class PasswordlessAuthService:
             extended_session: Include the `remember-me` param in the magic link, defaults to False.
         """
         self.redirect_field_name = redirect_field_name
-        self.next_url = get_redirect_url(request, self.redirect_field_name)  # type: ignore[arg-type]
+        self.next_url = get_redirect_url(request, self.redirect_field_name)
         self.extended_session = extended_session
         self.request = request
         self.site = Site.find_for_request(request)
 
     def _get_login_path(self, user):
-        token = self.login_token_generator_class().make_token(user)
-        uid = urlsafe_base64_encode(force_bytes(user.pk))
         login_path = reverse(
-            "users:do_passwordless_login", kwargs={"uidb64": uid, "token": token}
+            "users:do_passwordless_login",
+            kwargs=self.login_token_generator_class().make_url_kwargs(user),
         )
 
         if params := self._get_url_params():
@@ -101,11 +103,9 @@ class PasswordlessAuthService:
         return login_path
 
     def _get_signup_path(self, signup_obj):
-        token = self.signup_token_generator_class().make_token(user=signup_obj)
-        uid = urlsafe_base64_encode(force_bytes(signup_obj.pk))
-
         signup_path = reverse(
-            "users:do_passwordless_signup", kwargs={"uidb64": uid, "token": token}
+            "users:do_passwordless_signup",
+            kwargs=self.signup_token_generator_class().make_url_kwargs(signup_obj),
         )
 
         if params := self._get_url_params():
@@ -137,7 +137,7 @@ class PasswordlessAuthService:
 
     def send_login_email(self, user):
         login_path = self._get_login_path(user)
-        timeout_minutes = self.login_token_generator_class().TIMEOUT // 60
+        timeout = humanize_timeout(self.login_token_generator_class().TIMEOUT)
 
         context = {
             "user": user,
@@ -145,7 +145,7 @@ class PasswordlessAuthService:
             "name": user.get_full_name(),
             "username": user.get_username(),
             "login_path": login_path,
-            "timeout_minutes": timeout_minutes,
+            "timeout": timeout,
             "site": self.site,
         }
 
@@ -165,11 +165,11 @@ class PasswordlessAuthService:
 
     def send_new_account_login_email(self, signup_obj):
         signup_path = self._get_signup_path(signup_obj)
-        timeout_minutes = self.login_token_generator_class().TIMEOUT // 60
+        timeout = humanize_timeout(self.signup_token_generator_class().TIMEOUT)
 
         context = {
             "signup_path": signup_path,
-            "timeout_minutes": timeout_minutes,
+            "timeout": timeout,
             "site": self.site,
         }
 

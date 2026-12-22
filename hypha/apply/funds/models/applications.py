@@ -4,6 +4,7 @@ from typing import Optional
 import nh3
 from django import forms
 from django.conf import settings
+from django.contrib.auth.views import redirect_to_login
 from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
 from django.core.handlers.wsgi import WSGIRequest
@@ -23,7 +24,7 @@ from django.db.models import (
 )
 from django.db.models.functions import Coalesce, Left, Length
 from django.http import Http404
-from django.shortcuts import redirect, render
+from django.shortcuts import render
 from django.template.response import TemplateResponse
 from django.urls import reverse
 from django.utils.decorators import method_decorator
@@ -74,6 +75,44 @@ class ApplicationBaseManager(PageQuerySet):
         )
         return qs.order_by("end_date")
 
+    def with_open_round(self):
+        """Return the funds in this queryset that have an open round.
+
+        Sets open_round on each fund from a single query for all funds,
+        instead of one query per fund via ApplicationBase.open_round.
+
+        Wagtail pages store their tree position as a materialised path made
+        of fixed-width steps, one per level (steplen = 4), e.g.
+          000100020005      a fund
+          0001000200050003  a round under that fund
+        Removing the last step from a round's path gives its parent fund's path.
+
+        A fund should only have one open round, but if it has several,
+        setdefault() keeps the first one. Ordering by path makes that the same
+        round ApplicationBase.open_round (child_of(fund).open().first()) gives.
+
+        The rounds are loaded with only path and end_date, which is all
+        next_deadline() needs.
+        """
+        funds = list(self)
+        rounds = (
+            RoundBase.objects.open(specific=False)
+            .annotate(parent_path=Left("path", Length("path") - RoundBase.steplen))
+            .filter(parent_path__in=[fund.path for fund in funds])
+            .order_by("path")
+            .only("path", "end_date")
+        )
+        open_rounds = {}
+        for open_round in rounds:
+            open_rounds.setdefault(open_round.parent_path, open_round)
+
+        funds_with_open_round = []
+        for fund in funds:
+            fund.open_round = open_rounds.get(fund.path)
+            if fund.open_round:
+                funds_with_open_round.append(fund)
+        return funds_with_open_round
+
 
 class AsJsonMixin:
     @cached_property
@@ -109,7 +148,7 @@ class AsJsonMixin:
 @method_decorator(
     ratelimit(key="ip", rate=settings.DEFAULT_RATE_LIMIT, method="POST"), name="serve"
 )
-class ApplicationBase(EmailForm, WorkflowStreamForm, AsJsonMixin):  # type: ignore
+class ApplicationBase(EmailForm, WorkflowStreamForm, AsJsonMixin):
     is_creatable = False
 
     # Adds validation around forms & workflows. Isn't on Workflow class due to not displaying workflow field on Round
@@ -166,6 +205,14 @@ class ApplicationBase(EmailForm, WorkflowStreamForm, AsJsonMixin):  # type: igno
         help_text=_("Should the fund be listed on the front page."),
     )
 
+    allow_copying_to_clipboard = models.BooleanField(
+        _("Make questions copyable to clipboard"),
+        default=True,
+        help_text=_(
+            'Should the fund\'s application form be copyable to clipboard via the "Copy to clipboard" button.'
+        ),
+    )
+
     show_deadline = models.BooleanField(
         _("show deadline"),
         default=True,
@@ -199,9 +246,7 @@ class ApplicationBase(EmailForm, WorkflowStreamForm, AsJsonMixin):  # type: igno
     def serve(self, request):
         # Manually do what the login_required decorator does so that we can check settings
         if not request.user.is_authenticated and settings.FORCE_LOGIN_FOR_APPLICATION:
-            return redirect(
-                "{}?next={}".format(settings.WAGTAIL_FRONTEND_LOGIN_URL, request.path)
-            )
+            return redirect_to_login(request.get_full_path())
 
         if hasattr(request, "is_preview") or not self.open_round:
             return super().serve(request)
@@ -219,6 +264,7 @@ class ApplicationBase(EmailForm, WorkflowStreamForm, AsJsonMixin):  # type: igno
         FieldPanel("slack_channel"),
         FieldPanel("activity_digest_recipient_emails"),
         FieldPanel("list_on_front_page"),
+        FieldPanel("allow_copying_to_clipboard"),
         FieldPanel("show_deadline"),
     ]
 
@@ -237,8 +283,10 @@ class RoundBaseManager(PageQuerySet):
         rounds = rounds.filter(start_date__gt=date.today())
         return rounds
 
-    def open(self):
-        rounds = self.live().public().specific()
+    def open(self, specific=True):
+        rounds = self.live().public()
+        if specific:
+            rounds = rounds.specific()
         rounds = rounds.filter(
             Q(start_date__lte=date.today())
             & Q(Q(end_date__isnull=True) | Q(end_date__gte=date.today()))
@@ -251,13 +299,13 @@ class RoundBaseManager(PageQuerySet):
         return rounds
 
 
-class RoundBase(WorkflowStreamForm, SubmittableStreamForm):  # type: ignore
+class RoundBase(WorkflowStreamForm, SubmittableStreamForm):
     is_creatable = False
     submission_class = ApplicationSubmission
 
     objects = PageManager.from_queryset(RoundBaseManager)()
 
-    subpage_types = []  # type: ignore
+    subpage_types = []
 
     # Adds validation for making start_date required
     base_form_class = RoundBasePageAdminForm
@@ -380,6 +428,10 @@ class RoundBase(WorkflowStreamForm, SubmittableStreamForm):  # type: ignore
     @cached_property
     def fund(self):
         return self.get_parent()
+
+    @cached_property
+    def allow_copying_to_clipboard(self):
+        return self.fund.specific.allow_copying_to_clipboard
 
     @property
     def is_sealed(self):
@@ -617,7 +669,7 @@ class RoundBase(WorkflowStreamForm, SubmittableStreamForm):  # type: ignore
 @method_decorator(
     ratelimit(key="ip", rate=settings.DEFAULT_RATE_LIMIT, method="POST"), name="serve"
 )
-class LabBase(EmailForm, WorkflowStreamForm, SubmittableStreamForm, AsJsonMixin):  # type: ignore
+class LabBase(EmailForm, WorkflowStreamForm, SubmittableStreamForm, AsJsonMixin):
     is_creatable = False
     submission_class = ApplicationSubmission
 
@@ -688,8 +740,16 @@ class LabBase(EmailForm, WorkflowStreamForm, SubmittableStreamForm, AsJsonMixin)
         help_text=_("Should the lab be listed on the front page."),
     )
 
+    allow_copying_to_clipboard = models.BooleanField(
+        _("Make questions copyable to clipboard"),
+        default=True,
+        help_text=_(
+            'Should the lab\'s application form be copyable to clipboard via the "Copy to clipboard" button.'
+        ),
+    )
+
     parent_page_types = ["apply_home.ApplyHomePage"]
-    subpage_types = []  # type: ignore
+    subpage_types = []
 
     content_panels = WorkflowStreamForm.content_panels + [
         FieldPanel("lead"),
@@ -702,6 +762,7 @@ class LabBase(EmailForm, WorkflowStreamForm, SubmittableStreamForm, AsJsonMixin)
         FieldPanel("submission_id_prefix"),
         FieldPanel("activity_digest_recipient_emails"),
         FieldPanel("list_on_front_page"),
+        FieldPanel("allow_copying_to_clipboard"),
     ]
 
     edit_handler = TabbedInterface(
@@ -738,9 +799,7 @@ class LabBase(EmailForm, WorkflowStreamForm, SubmittableStreamForm, AsJsonMixin)
     def serve(self, request, *args, **kwargs):
         # Manually do what the login_required decorator does so that we can check settings
         if not request.user.is_authenticated and settings.FORCE_LOGIN_FOR_APPLICATION:
-            return redirect(
-                "{}?next={}".format(settings.WAGTAIL_FRONTEND_LOGIN_URL, request.path)
-            )
+            return redirect_to_login(request.get_full_path())
 
         if request.method == "POST":
             preview = "preview" in request.POST
