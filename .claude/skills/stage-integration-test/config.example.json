@@ -1,0 +1,64 @@
+{
+  "_comment": "Copy to config.local.json (not tracked by git) and fill in. Only test accounts. Passwords are optional: leave them empty and log in yourself in the browser pane when the agent asks. How to create the accounts on stage: references/stage-setup.md.",
+  "base_url": "https://stage-hypha.equalit.ie/",
+  "forbidden_hosts": [
+    "hypha.equalit.ie"
+  ],
+  "test_round_url": "https://stage-hypha.equalit.ie/grant-to-support-digital-resilience/",
+  "test_round_ext_url": "",
+  "applicant_pattern": "test-applicant-{run_id}@example.org",
+  "accounts": {
+    "staff": {
+      "login": "test-staff@example.org",
+      "password": "",
+      "groups": "Staff, Staff Admin"
+    },
+    "staff_plain": {
+      "login": "",
+      "password": "",
+      "groups": "Staff (optional, checks that plain staff cannot export)"
+    },
+    "reviewer": {
+      "login": "test-reviewer@example.org",
+      "password": ""
+    },
+    "applicant2": {
+      "login": "test-applicant-02@example.org",
+      "password": ""
+    },
+    "ext_reviewer": {
+      "login": "test-ext-reviewer@example.org",
+      "password": ""
+    },
+    "finance": {
+      "login": "test-finance@example.org",
+      "password": ""
+    },
+    "approver": {
+      "login": "",
+      "password": ""
+    },
+    "contracting": {
+      "login": "",
+      "password": ""
+    }
+  },
+  "mail": {
+    "_comment": "method: none | gmail-connector | web. With none, mail steps are Blocked. @example.org never receives mail if stage sends through Mailgun: use a real test mailbox with plus addressing (put that pattern in applicant_pattern and the logins above) for mail checks.",
+    "method": "none",
+    "web_url": "",
+    "search_hint": "to:<test mailbox address>"
+  },
+  "settings_known": {
+    "_comment": "Fill in what you know about stage env settings; empty means unknown and the agent will ask.",
+    "ENFORCE_TWO_FACTOR": null,
+    "PROJECTS_ENABLED": null,
+    "SUBMISSIONS_EXPORT_ACCESS_STAFF": null,
+    "reviewer_settings_use_settings": null
+  },
+  "redmine": {
+    "markup": "markdown",
+    "category": "Hypha staging",
+    "tracker": "Bug"
+  }
+}

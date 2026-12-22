@@ -1,0 +1,146 @@
+# Интерфейс Hypha: что сверено с кодом
+
+Сверено с кодом ветки `stage` 2026-12-22 (upstream f2e1bbb0c). После каждого синка с
+upstream перепроверить (раздел «Как перепроверить» в конце) и обновить дату.
+
+## Адреса
+
+| Что | Адрес |
+|---|---|
+| Вход / регистрация без пароля | `/auth/` |
+| Вход по паролю | `/login/` |
+| Выход | только кнопка «Log out» в меню пользователя (POST на `/logout/`) |
+| Дашборд | `/dashboard/` |
+| Все заявки (staff) | `/apply/submissions/all/` (`/apply/submissions/` редиректит сюда) |
+| Заявка | `/apply/submissions/<id>/` |
+| PDF заявки | `/apply/submissions/<id>/download/` |
+| Выгрузка CSV: старт | кнопка «Export as CSV» (тот же список с `?format=csv` и текущими фильтрами) |
+| Выгрузка CSV: статус | `/apply/submissions/all/submission-export-status/` |
+| Выгрузка CSV: скачать | `/apply/submissions/all/submission-export-download/` (одноразово) |
+| Wagtail admin | `/admin/` |
+
+## Кнопки и поля заявителя
+
+- Форма заявки: «Save draft», «Preview and submit» (включается JavaScript через пару
+  секунд), на предпросмотре «Submit for review». Если на staging выключен
+  `SUBMISSION_PREVIEW_REQUIRED`, вместо предпросмотра сразу «Submit for review».
+- Повторная отправка после запроса информации: «Submit».
+
+## Статусы workflow «Request» (одноэтапный, по умолчанию)
+
+Как видит staff (в скобках, как видит заявитель, если отличается):
+
+Draft → Need screening («Application Received») → Internal Review («<ORG_SHORT_NAME> Review», на staging
+предположительно «eQ Review») → Ready for Discussion → Ready for Determination → Accepted /
+Accepted but additional info required / Dismissed. Плюс «More information required».
+
+Переходы (пункты в «Update status»): «Open Review», «Close Review», «Request More
+Information», «Ready for Determination», «Accept», «Accept but additional info
+required», «Dismiss», откаты с «(revert)».
+
+## Статусы workflow «Request with external review»
+
+Need screening → (Open Review) Internal Review → (Close Review) Ready for Discussion →
+(Open External Review) External Review → (Close Review) Ready for Discussion →
+(Ready for Determination) Ready for Determination → Accepted / Dismissed.
+
+Кто может писать рецензию (`review`) на этапе:
+
+| Этап | Staff | Reviewer |
+|---|---|---|
+| Need screening, Internal Review, Ready for Discussion, Ready for Determination | да | нет |
+| External Review | да | да |
+
+Видеть заявку (`view`) могут staff, заявитель и reviewer на всех этапах, кроме тех,
+что скрыты от заявителя («Ready for Discussion», «Ready for Determination»). Дальше
+видимость для рецензентов режут Reviewer Settings (ниже).
+
+## Решение (determination)
+
+Варианты: «Approved», «Dismissed», «More information requested». Кнопка «Add
+determination».
+
+## Блоки на странице заявки (staff)
+
+«Screening decision», «Assign reviewers» / «Reviewers», «Update status», «Add a
+review», «Add determination», «Create project» (если проекты включены), вкладка
+Activity, комментарии с выбором видимости.
+
+## Reviewer Settings (Wagtail admin → Apply → Reviewer Settings)
+
+Поля: `submission` (All Submissions / Only reviewed Submissions), `state` (All States /
+Only External review and higher / Only External review), `outcome` (All Outcomes /
+All Outcomes Except Dismissed / Only Accepted), `assigned` (только назначенные),
+`use settings` (включает всё перечисленное).
+
+**По умолчанию `use settings` выключено: любой Reviewer видит и открывает все заявки.**
+
+## Выгрузка CSV
+
+- Право: `SUBMISSIONS_EXPORT_ACCESS_STAFF_ADMIN` (по умолчанию да) для группы Staff
+  Admin, `SUBMISSIONS_EXPORT_ACCESS_STAFF` (по умолчанию нет) для обычного Staff.
+- Асинхронно (Celery): «Export as CSV» с подтверждением → «Started CSV generation.» →
+  кнопка скачивания и задача «Download exported submissions» в дашборде.
+- Учитывает текущие фильтры и поиск списка.
+- Колонки: «Application #», «URL», затем вопросы формы (именованные поля вроде названия,
+  имени и e-mail заявителя, суммы впереди). Статуса, фонда, раунда, даты подачи нет.
+- Скачивание одноразовое: после него выгрузка удаляется; у пользователя без выгрузки
+  адрес скачивания даёт 404.
+- Выгрузки выбранных галочками заявок нет. Массовые операции: смена статуса, рецензенты,
+  удаление, анонимизация.
+
+## Проекты (если `PROJECTS_ENABLED`)
+
+- Статусы проекта: Draft → Internal approval → Contracting → Invoicing and reporting →
+  Closing → Complete.
+- Статусы счёта: Submitted, Resubmitted, Changes requested by staff, Changes requested
+  by finance, Approved by staff, Approved by finance, Paid, Payment failed, Declined.
+- Группы: Applicant, Staff, Reviewer, Staff Admin, Community reviewer, Approver,
+  Finance, Contracting.
+
+## Настройки окружения, от которых зависят сценарии
+
+`ENFORCE_TWO_FACTOR` (2FA обязательна), `ENABLE_PUBLIC_SIGNUP` (регистрация с `/auth/`),
+`PASSWORDLESS_LOGIN_TIMEOUT` / `PASSWORDLESS_SIGNUP_TIMEOUT` (900 с = 15 минут),
+`PROJECTS_ENABLED`, `SUBMISSION_PREVIEW_REQUIRED`, `SUBMISSIONS_EXPORT_ACCESS_STAFF`,
+`SUBMISSIONS_DRAFT_ACCESS_STAFF`, `REVIEW_RATE_CHOICES`, `HIJACK_ENABLE`. Значения на
+staging агент не видит; если сценарий упирается в одну из них, спросить пользователя.
+
+Почта: в `hypha/settings/production.py` письма идут через Mailgun. Если staging собран с
+этими настройками, письма уходят на настоящие адреса: на `@example.org` они не дойдут.
+Поэтому для проверки писем в конфиге нужен реальный тестовый ящик (см.
+`config.example.json`, `mail`).
+
+## Не дефекты (так задумано)
+
+- Рецензент видит все заявки, когда Reviewer Settings не включены (наблюдение, не BUG).
+- В CSV нет колонок статуса, фонда, раунда, даты подачи.
+- Нет выгрузки выбранных заявок.
+- Повторное скачивание той же выгрузки даёт 404.
+- «Preview and submit» неактивна первые секунды.
+- Внешний рецензент не может писать рецензию до этапа «External Review».
+- Названия статусов для заявителя отличаются от названий для staff («Application
+  Received» вместо «Need screening»).
+
+## Известный шум в консоли и сети
+
+Пополнять по итогам прогонов, когда команда решила, что это не дефект. Сейчас пусто:
+любая ошибка JavaScript или ответ 4xx/5xx записывается.
+
+## Известные дефекты staging
+
+- Логотип в шапке ведёт на production (https://hypha.equalit.ie/). Пока не исправлено,
+  записывать в каждый отчёт с той же формулировкой, чтобы Redmine не плодил дубли
+  (если задача уже есть, указать её номер в наблюдениях вместо нового BUG).
+
+## Как перепроверить после синка
+
+```bash
+grep -rn "_(\"" hypha/apply/funds/workflows/definitions/single_stage.py hypha/apply/funds/workflows/definitions/single_stage_external.py | grep -i "display\|public\|transitions" | head -60
+grep -rn "Add a review\|Add determination\|Create project\|Update status\|Screening decision\|Assign reviewers\|Export as CSV\|Download as PDF\|Preview and submit\|Submit for review\|Save draft" hypha/apply --include=*.html | wc -l
+sed -n '/def export_submissions_to_csv/,/return csv_stream/p' hypha/apply/funds/utils.py
+grep -n "SUBMISSIONS_EXPORT\|PROJECTS_ENABLED\|ENFORCE_TWO_FACTOR\|SUBMISSION_PREVIEW_REQUIRED" hypha/settings/base.py
+grep -n "path(" hypha/apply/funds/urls.py | grep -i "export\|download"
+```
+
+Если что-то переименовано или убрано, поправить этот файл и `scenarios.md`.

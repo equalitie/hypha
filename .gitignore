@@ -164,3 +164,7 @@ GitHub.sublime-settings
 
 # Plugin checkouts, e.g. https://github.com/HyphaApp/hypha-plugins
 /plugins/
+
+# Stage integration test runs and local test-account config (stage-integration-test skill)
+/qa-runs/
+.claude/skills/stage-integration-test/config.local.json

@@ -1,0 +1,18 @@
+tracker,subject,description,priority,status,category,start_date
+Bug,[BUG-001] Логотип на staging ведёт на production,"- **Сценарий и шаг:** S1, шаг 1
+- **Роль:** Гость
+- **URL:** https://stage-hypha.equalit.ie/
+- **Серьёзность:** Серьёзный
+
+**Ожидалось:** Ссылка логотипа в шапке ведёт на https://stage-hypha.equalit.ie/
+
+**Фактически:** Ссылка логотипа ведёт на https://hypha.equalit.ie/ (production)
+
+**Шаги для воспроизведения:**
+
+1. Открыть https://stage-hypha.equalit.ie/
+2. Навести курсор на логотип в шапке и посмотреть адрес ссылки
+
+**Скриншоты:** `S1_step1_before.png`
+
+**Время (UTC):** 2026-11-26T10:00:00Z; **браузер:** Chromium",High,New,Hypha staging,2026-11-26

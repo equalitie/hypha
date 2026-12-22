@@ -173,12 +173,16 @@ is done when the PR into `stage` is open. Tell the user what to check on the sta
 environment after it is merged and deployed (at least: login and 2FA page with our
 contact paragraph, a review form with our rating labels, favicons, and one e-mail of each
 ported override type, such as password set/reset and a submission confirmation), plus
-any upstream feature from this range they care about.
+any upstream feature from this range they care about. These checks are automated by the
+`stage-integration-test` skill (smoke mode, scenario S12 covers our customizations):
+suggest running it once the PR is deployed.
 
 ## 9. Promote `stage` to `main` (only after stage is verified)
 
 Do this only when the user says stage was checked and is fine; it is a separate request,
-often days later. Ask again before pushing or opening the PR.
+often days later. Ask again before pushing or opening the PR. If a
+`stage-integration-test` report exists for this stage version (`qa-runs/*/`), mention
+its open blocking or major defects; if there is none, ask whether stage was tested.
 
 ```bash
 git fetch origin
