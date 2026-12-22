@@ -17,6 +17,7 @@ Commands (all print plain text for the agent):
   list   [--to ADDR] [--since 60m]      Summaries of recent messages.
   show   UID [--links]                  Summary and text body of one message.
   check  UID [--expect TEXT ...]        Only the empty-substitution check.
+  diag                                  Folders, counts, dates; no addresses or subjects.
 
 Exit codes: 0 found/ok, 1 not found or check failed, 2 configuration or IMAP error.
 
@@ -320,6 +321,41 @@ def cmd_check(conn, args):
     return 0 if not problems else 1
 
 
+def cmd_diag(conn, args):
+    """Mailbox structure only: folders, counts, dates. No addresses or subjects."""
+    typ, folders = conn.list()
+    print("folders:")
+    for line in folders or []:
+        raw = line.decode(errors="replace") if isinstance(line, bytes) else str(line)
+        m = re.search(r'"([^"]+)"\s*$|(\S+)\s*$', raw)
+        name = (m.group(1) or m.group(2)) if m else raw
+        typ, st = conn.status(f'"{name}"', "(MESSAGES UNSEEN)")
+        print(f"  {name}: {st[0].decode(errors='replace') if typ == 'OK' else 'n/a'}")
+    conn.select(args.folder, readonly=True)
+    typ, data = conn.uid("SEARCH", None, "ALL")
+    uids = data[0].split() if typ == "OK" else []
+    print(f"{args.folder}: {len(uids)} message(s) in total")
+    for days in (1, 7, 30):
+        day = (datetime.now(UTC) - timedelta(days=days)).strftime("%d-%b-%Y")
+        typ, d = conn.uid("SEARCH", None, "SINCE", day)
+        print(f"  server SINCE {day} ({days}d): {len(d[0].split()) if typ == 'OK' else 'n/a'}")
+    user_local = args.user.split("@")[0].lower()
+    print("newest messages (uid, Date header, INTERNALDATE, recipients):")
+    for uid in uids[-10:]:
+        typ, d = conn.uid("FETCH", uid, "(INTERNALDATE BODY.PEEK[HEADER])")
+        meta = b"".join(x[0] for x in d if isinstance(x, tuple)).decode(errors="replace")
+        raw = b"".join(x[1] for x in d if isinstance(x, tuple))
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+        dt = msg_date(msg)
+        internal = re.search(r'INTERNALDATE "([^"]+)"', meta)
+        rcpt = recipients(msg)
+        plus = sum(1 for a in rcpt if a.startswith(user_local + "+"))
+        print(f"  {uid.decode()}: date={'ok ' + dt.strftime('%Y-%m-%d %H:%M %z') if dt else 'UNPARSED'}"
+              f" internal={internal.group(1) if internal else '?'}"
+              f" recipients={len(rcpt)} plus-addressed={plus}")
+    return 0
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -340,13 +376,16 @@ def main():
     c = sub.add_parser("check")
     c.add_argument("uid")
     c.add_argument("--expect", action="append", default=[])
+    sub.add_parser("diag", help="folders, counts and dates only, no addresses")
     args = p.parse_args()
 
     imap, password = load_settings()
     args.folder = imap.get("folder") or "INBOX"
+    args.user = imap["user"]
     conn = connect(imap, password)
     try:
-        return {"wait": cmd_wait, "list": cmd_list, "show": cmd_show, "check": cmd_check}[
+        return {"wait": cmd_wait, "list": cmd_list, "show": cmd_show, "check": cmd_check,
+                "diag": cmd_diag}[
             args.cmd
         ](conn, args)
     finally:
