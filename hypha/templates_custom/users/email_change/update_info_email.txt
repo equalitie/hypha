@@ -1,0 +1,14 @@
+{% load i18n wagtailadmin_tags %}{% autoescape off %}{% base_url_setting as base_url %}{% firstof name username as user %}
+{% blocktrans %}Dear {{ user }},{% endblocktrans %}
+
+{% blocktrans %}There was an attempt to change the email address associated with your account on the {{ ORG_LONG_NAME }}'s Grant Programs & Opportunities website. If you did not authorize this action, please contact our support team at {{ ORG_EMAIL }} {% endblocktrans %}
+{% if unverified_email %}
+{% blocktrans %}The address requested is: {{ unverified_email }}. The change only takes effect once it has been confirmed from that address.{% endblocktrans %}
+{% endif %}
+
+
+{% blocktrans %}Kind Regards,{% endblocktrans %}
+
+--
+{{ ORG_LONG_NAME }}
+{% if site %}{{ site.root_url }}{% else %}{{ base_url }}{% endif %}{% endautoescape %}

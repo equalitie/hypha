@@ -39,30 +39,32 @@ Overrides with an upstream original (port upstream changes into our copy, keep o
 - `messages/email/`: `base.html`, `applicant_base.html`, `contract_uploaded.html`,
   `determination.html`, `invited_to_proposal.html`, `ready_for_invoicing.html`,
   `submission_confirmation.html`, `transition.html`
-- `users/email_change/confirm_email.txt`
+- `users/email_change/`: `confirm_email.txt`, `update_info_email.txt`
 - `users/emails/`: `confirm_access.md`, `passwordless_login_email.md`,
   `passwordless_new_account_login.md`, `set_password.txt`, `set_password_subject.txt`
 - `users/password_reset/email.txt`
 
 Our wording style: "<org>'s Grant Programs & Opportunities website", sign-off with the org
-name and our website, no "The X Team" line.
+name and our website, no "The X Team" line. Use the variables the mail context really
+provides: `ORG_LONG_NAME`, `ORG_SHORT_NAME`, `ORG_EMAIL` (uppercase, from
+`get_email_context` in `hypha/apply/users/utils.py`) and the preformatted `timeout`
+("active for {{ timeout }}", never "{{ timeout }} minutes"). Lowercase `org_*` names
+render empty.
 
-Known stale or orphaned (as of 2026-12-22, upstream f2e1bbb0c):
+History of fixes in the 2026-12-22 sync (upstream f2e1bbb0c):
 
-- Ported in the 2026-12-22 sync: `timeout_minutes` -> preformatted `{{ timeout }}` (#5074)
-  in `confirm_access.md`, `passwordless_login_email.md`, `passwordless_new_account_login.md`;
-  `{% autoescape off %}` wrapper (#5029) in `confirm_email.txt`, `set_password.txt`,
-  `password_reset/email.txt`.
-- `users/email_change/update_info_email.html`: upstream switched to
-  `update_info_email.txt` in #5029, so our `.html` override is no longer used.
+- Ported `timeout_minutes` -> `{{ timeout }}` (#5074) and the `{% autoescape off %}`
+  wrapper of plain-text e-mails (#5029).
+- Fixed a pre-existing bug: our copies used lowercase `org_long_name`, `org_short_name`,
+  `org_email` and `timeout_days`, which no code provides, so live e-mails showed
+  "on the 's Grant Programs" and "active for  days". Now uppercase ORG_* and `timeout`.
+- Moved `update_info_email.html` to `update_info_email.txt` (upstream renamed it in #5029)
+  and added upstream's `unverified_email` paragraph.
+
+Still open:
+
 - `navigation/primarynav.html`, `users/emails/passwordless_login_no_account_found.md`:
   no upstream original exists. Likely dead overrides; confirm nothing includes them.
-- Variables used in our copies that no code provides (render empty, confirmed by
-  rendering on 2026-12-22: "on the 's Grant Programs", "active for  days"):
-  `org_long_name`, `org_short_name`, `org_email`, `timeout_days`. Mail context provides
-  `ORG_LONG_NAME`, `ORG_SHORT_NAME`, `ORG_EMAIL` (`hypha/core/mail.py`,
-  `hypha/apply/users/utils.py`) and, since #5074, a preformatted `timeout`. Ask the user
-  before fixing these: it changes live e-mails.
 
 ## 4. Things that are NOT customizations
 

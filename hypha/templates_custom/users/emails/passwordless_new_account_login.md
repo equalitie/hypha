@@ -10,12 +10,12 @@
 
 {% blocktrans %}If you did not request this email, please ignore it.{% endblocktrans %}
 
-{% if org_email %}
-{% blocktrans %}For any questions or concerns, feel free to contact us at {{ org_email }}.{% endblocktrans %}
+{% if ORG_EMAIL %}
+{% blocktrans %}For any questions or concerns, feel free to contact us at {{ ORG_EMAIL }}.{% endblocktrans %}
 {% endif %}
 
 {% blocktrans %}Kind regards,{% endblocktrans %}
 
 --
-{{ org_long_name }}
+{{ ORG_LONG_NAME }}
 https://equalit.ie
