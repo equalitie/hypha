@@ -1,4 +1,4 @@
-{% load i18n wagtailadmin_tags %}{% base_url_setting as base_url %}
+{% load i18n wagtailadmin_tags %}{% autoescape off %}{% base_url_setting as base_url %}
 {% blocktranslate %}Dear {{ user }},{% endblocktranslate %}
 
 {% blocktranslate %}You're receiving this email because you requested a password reset for your user account at {{ org_long_name }}.{% endblocktranslate %}
@@ -12,4 +12,4 @@ The {{ org_short_name }} Team{% endblocktrans %}
 
 --
 {{ org_long_name }}
-https://equalit.ie
+https://equalit.ie{% endautoescape %}

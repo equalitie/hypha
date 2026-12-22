@@ -1,4 +1,4 @@
-{% load i18n wagtailadmin_tags %}{% base_url_setting as base_url %}{% firstof name username as user %}
+{% load i18n wagtailadmin_tags %}{% autoescape off %}{% base_url_setting as base_url %}{% firstof name username as user %}
 {% blocktrans %}Dear {{ user }},{% endblocktrans %}
 
 {% blocktrans %}Did you try to change the email address associated with your account on the {{ org_long_name }}'s Grant Programs & Opportunities website? Please confirm your email by clicking the link below or copying and pasting it into your browser:
@@ -12,4 +12,4 @@
 
 --
 {{ org_long_name }}
-{% if site %}{{ site.root_url }}{% else %}{{ base_url }}{% endif %}
+{% if site %}{{ site.root_url }}{% else %}{{ base_url }}{% endif %}{% endautoescape %}

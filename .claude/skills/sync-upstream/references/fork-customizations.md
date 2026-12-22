@@ -4,7 +4,7 @@ Inventory of what our fork changes on top of upstream, and how each change must 
 sync. Keep it current: every sync ends by updating this file (see SKILL.md, step 8).
 `scripts/fork_drift.sh` lists the files; this file says what they are for.
 
-Last verified against upstream: 0666bb7ac (Python updates 2026-10-26, #5043).
+Last verified against upstream: f2e1bbb0c (Add reviewer tasks, #5111), sync of 2026-12-22.
 
 ## 1. Edited upstream files (git merges these, may conflict)
 
@@ -49,14 +49,20 @@ name and our website, no "The X Team" line.
 
 Known stale or orphaned (as of 2026-12-22, upstream f2e1bbb0c):
 
+- Ported in the 2026-12-22 sync: `timeout_minutes` -> preformatted `{{ timeout }}` (#5074)
+  in `confirm_access.md`, `passwordless_login_email.md`, `passwordless_new_account_login.md`;
+  `{% autoescape off %}` wrapper (#5029) in `confirm_email.txt`, `set_password.txt`,
+  `password_reset/email.txt`.
 - `users/email_change/update_info_email.html`: upstream switched to
   `update_info_email.txt` in #5029, so our `.html` override is no longer used.
 - `navigation/primarynav.html`, `users/emails/passwordless_login_no_account_found.md`:
   no upstream original exists. Likely dead overrides; confirm nothing includes them.
-- Variables used in our copies that no code provides (render empty today, before any
-  sync): `org_long_name`, `org_short_name`, `org_email`, `timeout_days`. Upstream
-  provides `ORG_LONG_NAME`, `ORG_SHORT_NAME`, `ORG_EMAIL` and, since #5074, a preformatted
-  `timeout`. Ask the user before fixing these: it changes live e-mails.
+- Variables used in our copies that no code provides (render empty, confirmed by
+  rendering on 2026-12-22: "on the 's Grant Programs", "active for  days"):
+  `org_long_name`, `org_short_name`, `org_email`, `timeout_days`. Mail context provides
+  `ORG_LONG_NAME`, `ORG_SHORT_NAME`, `ORG_EMAIL` (`hypha/core/mail.py`,
+  `hypha/apply/users/utils.py`) and, since #5074, a preformatted `timeout`. Ask the user
+  before fixing these: it changes live e-mails.
 
 ## 4. Things that are NOT customizations
 
