@@ -44,10 +44,17 @@
     }
   },
   "mail": {
-    "_comment": "method: none | gmail-connector | web. With none, mail steps are Blocked. @example.org never receives mail if stage sends through Mailgun: use a real test mailbox with plus addressing (put that pattern in applicant_pattern and the logins above) for mail checks.",
+    "_comment": "method: none | imap | web | gmail-connector. With none, mail steps are Blocked. imap: scripts/mail_imap.py reads the test mailbox read-only; password from env HYPHA_QA_IMAP_PASSWORD or imap.password. @example.org never receives mail if stage delivers mail for real: use plus addresses of a real test mailbox in applicant_pattern and the logins above.",
     "method": "none",
-    "web_url": "",
-    "search_hint": "to:<test mailbox address>"
+    "imap": {
+      "host": "",
+      "port": 993,
+      "ssl": true,
+      "user": "",
+      "password": "",
+      "folder": "INBOX"
+    },
+    "web_url": ""
   },
   "settings_known": {
     "_comment": "Fill in what you know about stage env settings; empty means unknown and the agent will ask.",
