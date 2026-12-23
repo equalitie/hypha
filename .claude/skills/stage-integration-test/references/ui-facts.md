@@ -139,6 +139,13 @@ staging агент не видит; если сценарий упирается
 - Внешний рецензент не может писать рецензию до этапа «External Review».
 - Названия статусов для заявителя отличаются от названий для staff («Application
   Received» вместо «Need screening»).
+- Форма рецензии конкурса «Grant to Support Digital Resilience» (подтверждено командой
+  2026-12-23): список No/Maybe/Yes (поле рекомендации) подписан «If approved, initial
+  suggestions for integrating our services», под ним текстовое поле с той же подписью,
+  переключатель видимости Private / Reviewers and Staff подписан «If additional
+  information is needed to make a decision, what is it?». Поля оценки (score) в форме
+  нет, поэтому в сводке «Overall Score -». В просмотре рецензии staff видит стандартные
+  названия «Recommendation», «Comments», «Visibility». Всё это не дефект.
 
 ## Известный шум в консоли и сети
 
@@ -147,9 +154,14 @@ staging агент не видит; если сценарий упирается
 
 ## Известные дефекты staging
 
-- Логотип в шапке ведёт на production (https://hypha.equalit.ie/). Пока не исправлено,
-  записывать в каждый отчёт с той же формулировкой, чтобы Redmine не плодил дубли
-  (если задача уже есть, указать её номер в наблюдениях вместо нового BUG).
+- Логотип в шапке ведёт на «Site logo link» из Wagtail Settings → System settings (шаблон
+  `base-apply.html`); запись Sites на логотип не влияет. Исправлено 2026-12-23: ссылка
+  ведёт на https://stage-hypha.equalit.ie/. Проверять в каждом прогоне; если снова
+  production, дефект «Серьёзный» (после синка с production настройки могут вернуться).
+- Ссылки в письмах «Welcome» и «Successful login» строятся из записи Wagtail Sites
+  (`site.root_url`). Исправлено 2026-12-23 (hostname stage-hypha.equalit.ie, порт 443).
+  Проверять в каждом прогоне: ссылка в письме начинается с
+  `https://stage-hypha.equalit.ie/`; иначе дефект «Серьёзный».
 
 ## Как перепроверить после синка
 
